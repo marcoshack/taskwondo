@@ -228,6 +228,7 @@ func main() {
 	// including of people who never completed signup — so expired rows are purged.
 	emailVerifRepo := repository.NewEmailVerificationRepository(db)
 	passwordResetRepo := repository.NewPasswordResetRepository(db)
+	oauthRepo := repository.NewOAuthServerRepository(db)
 
 	// Set up periodic scheduler
 	scheduler := workers.NewScheduler(log.Logger)
@@ -268,6 +269,14 @@ func main() {
 	tokenCleanup := workers.NewTokenCleanupTask(log.Logger,
 		workers.TokenStore{Name: "email_verification", Repo: emailVerifRepo},
 		workers.TokenStore{Name: "password_reset", Repo: passwordResetRepo},
+		// OAuth server: tokens first (an expired parent takes its exchanged
+		// children with it), then codes, dead sessions, dead grants, and
+		// dynamic clients nobody consented to within 7 days.
+		workers.TokenStore{Name: "oauth_tokens", Repo: workers.CleanupFunc(oauthRepo.DeleteExpiredTokens)},
+		workers.TokenStore{Name: "oauth_codes", Repo: workers.CleanupFunc(oauthRepo.DeleteExpiredCodes)},
+		workers.TokenStore{Name: "oauth_sessions", Repo: workers.CleanupFunc(oauthRepo.DeleteDeadSessions)},
+		workers.TokenStore{Name: "oauth_grants", Repo: workers.CleanupFunc(oauthRepo.DeleteDeadGrants)},
+		workers.TokenStore{Name: "oauth_dynamic_clients", Repo: workers.CleanupFunc(oauthRepo.DeleteUnusedDynamicClients)},
 	)
 	scheduler.Add(workers.PeriodicTask{
 		Name:     "token.cleanup",

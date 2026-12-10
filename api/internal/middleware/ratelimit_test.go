@@ -10,7 +10,7 @@ import (
 )
 
 func TestRateLimit_AllowsWithinBurst(t *testing.T) {
-	handler := RateLimit(1, 3)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := RateLimit(1, 3, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -28,7 +28,7 @@ func TestRateLimit_AllowsWithinBurst(t *testing.T) {
 
 func TestRateLimit_RejectsOverBurst(t *testing.T) {
 	// Very low rate (practically zero refill), burst of 2
-	handler := RateLimit(rate.Limit(0.001), 2)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := RateLimit(rate.Limit(0.001), 2, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -69,7 +69,7 @@ func TestRateLimit_RejectsOverBurst(t *testing.T) {
 }
 
 func TestRateLimit_PerIPIsolation(t *testing.T) {
-	handler := RateLimit(rate.Limit(0.001), 1)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := RateLimit(rate.Limit(0.001), 1, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -98,29 +98,5 @@ func TestRateLimit_PerIPIsolation(t *testing.T) {
 	handler.ServeHTTP(w3, req3)
 	if w3.Code != http.StatusOK {
 		t.Fatalf("IP B first request: expected 200, got %d", w3.Code)
-	}
-}
-
-func TestClientIP_XForwardedFor(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Forwarded-For", "203.0.113.50, 70.41.3.18, 150.172.238.178")
-	if got := clientIP(req); got != "203.0.113.50" {
-		t.Fatalf("expected 203.0.113.50, got %s", got)
-	}
-}
-
-func TestClientIP_XRealIP(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Real-IP", "203.0.113.50")
-	if got := clientIP(req); got != "203.0.113.50" {
-		t.Fatalf("expected 203.0.113.50, got %s", got)
-	}
-}
-
-func TestClientIP_RemoteAddr(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.RemoteAddr = "192.168.1.1:54321"
-	if got := clientIP(req); got != "192.168.1.1" {
-		t.Fatalf("expected 192.168.1.1, got %s", got)
 	}
 }

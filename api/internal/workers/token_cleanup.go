@@ -13,6 +13,12 @@ type tokenCleanupRepository interface {
 	DeleteExpired(ctx context.Context) (int64, error)
 }
 
+// CleanupFunc adapts a delete-expired function to a TokenStore repository.
+type CleanupFunc func(ctx context.Context) (int64, error)
+
+// DeleteExpired calls f.
+func (f CleanupFunc) DeleteExpired(ctx context.Context) (int64, error) { return f(ctx) }
+
 // TokenStore names a repository of expiring tokens for the cleanup task to purge.
 // Name is used for logging only.
 type TokenStore struct {

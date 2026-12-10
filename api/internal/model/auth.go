@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -49,15 +50,34 @@ type AuthInfo struct {
 	Email               string
 	GlobalRole          string
 	ForcePasswordChange bool
-	Permissions         []string // API key scopes; empty = full access
-	KeyType             string   // "", "user", or "system"
-	KeyID               uuid.UUID
-	KeyName             string
+	Permissions         []string  // API key scopes; empty = full access
+	KeyType             string    // "" (web session), "user", "system" or "oauth"
+	KeyID               uuid.UUID // API key id, or the OAuth grant id
+	KeyName             string    // API key name, or the OAuth client name
+
+	// OAuth principal fields, set only when KeyType == KeyTypeOAuth.
+	ClientID  string    // the grant's client (the connector, for exchanged tokens)
+	SessionID uuid.UUID // the OAuth session the token belongs to
+	Resource  string    // the token's canonical resource URL
+	Scopes    []string  // the token's scopes
+	ExpiresAt time.Time // the token's expiry
+	Actor     string    // the client that obtained the token by exchange, if any
 }
 
 // IsSystemKey returns true if this auth info represents a system API key.
 func (a *AuthInfo) IsSystemKey() bool {
 	return a.KeyType == KeyTypeSystem
+}
+
+// IsOAuth returns true if this auth info represents an OAuth access token.
+func (a *AuthInfo) IsOAuth() bool {
+	return a.KeyType == KeyTypeOAuth
+}
+
+// IsWebSession returns true if this auth info comes from a browser JWT, not
+// from any kind of key or token.
+func (a *AuthInfo) IsWebSession() bool {
+	return a.KeyType == ""
 }
 
 // HasPermission checks whether the auth info allows the given HTTP method.

@@ -56,11 +56,19 @@ type AdminService struct {
 	projects   AdminProjectRepository
 	members    AdminMemberRepository
 	inspection AdminInspectionRepository
+	// oauthRevoker signs a user out of every OAuth app when an admin resets
+	// their password.
+	oauthRevoker OAuthGrantRevoker
 }
 
 // NewAdminService creates a new AdminService.
 func NewAdminService(users AdminUserRepository, projects AdminProjectRepository, members AdminMemberRepository, inspection AdminInspectionRepository) *AdminService {
 	return &AdminService{users: users, projects: projects, members: members, inspection: inspection}
+}
+
+// SetOAuthRevoker configures the revocation of OAuth grants on password resets.
+func (s *AdminService) SetOAuthRevoker(r OAuthGrantRevoker) {
+	s.oauthRevoker = r
 }
 
 // ListUsers returns all users in the system.
@@ -292,6 +300,10 @@ func (s *AdminService) ResetUserPassword(ctx context.Context, userID uuid.UUID) 
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return "", fmt.Errorf("hashing password: %w", err)
+	}
+
+	if err := revokeOAuthAccess(ctx, s.oauthRevoker, userID); err != nil {
+		return "", err
 	}
 
 	if err := s.users.UpdatePasswordHash(ctx, userID, string(hash), true); err != nil {

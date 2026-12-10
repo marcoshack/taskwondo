@@ -138,6 +138,32 @@ type AuthService struct {
 	jwtSecret          []byte
 	jwtExpiry          time.Duration
 	providers          map[string]OAuthProvider // static providers from env vars (fallback)
+	oauthRevoker       OAuthGrantRevoker
+}
+
+// OAuthGrantRevoker revokes every OAuth grant (and so every session and
+// token) of a user. Credential resets call it so a password change also
+// signs out every connected app.
+type OAuthGrantRevoker interface {
+	RevokeAllForUser(ctx context.Context, userID uuid.UUID) error
+}
+
+// SetOAuthRevoker configures the revocation of OAuth grants on credential resets.
+func (s *AuthService) SetOAuthRevoker(r OAuthGrantRevoker) {
+	s.oauthRevoker = r
+}
+
+// revokeOAuthAccess revokes the user's OAuth grants before a credential
+// change is stored, so a failure leaves the old password in place rather than
+// a new password with live app sessions.
+func revokeOAuthAccess(ctx context.Context, r OAuthGrantRevoker, userID uuid.UUID) error {
+	if r == nil {
+		return nil
+	}
+	if err := r.RevokeAllForUser(ctx, userID); err != nil {
+		return fmt.Errorf("revoking oauth access: %w", err)
+	}
+	return nil
 }
 
 // NewAuthService creates a new AuthService.
@@ -938,6 +964,10 @@ func (s *AuthService) ResetPasswordWithToken(ctx context.Context, rawToken, pass
 		return "", nil, fmt.Errorf("hashing password: %w", err)
 	}
 
+	if err := revokeOAuthAccess(ctx, s.oauthRevoker, user.ID); err != nil {
+		return "", nil, err
+	}
+
 	if err := s.users.UpdatePasswordHash(ctx, user.ID, string(hash), false); err != nil {
 		return "", nil, fmt.Errorf("updating password: %w", err)
 	}
@@ -1254,6 +1284,10 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uuid.UUID, oldP
 	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("hashing password: %w", err)
+	}
+
+	if err := revokeOAuthAccess(ctx, s.oauthRevoker, userID); err != nil {
+		return err
 	}
 
 	if err := s.users.UpdatePasswordHash(ctx, userID, string(hash), false); err != nil {

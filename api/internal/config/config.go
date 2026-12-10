@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"time"
@@ -83,6 +84,13 @@ type Config struct {
 	// Ollama (optional — semantic search)
 	OllamaURL   string // Ollama API URL (e.g. "http://ollama:11434"); empty = disabled
 	OllamaModel string // Embedding model name (default: "nomic-embed-text")
+
+	// Client IP resolution: peers in these ranges are trusted proxies whose
+	// X-Forwarded-For is believed (TRUSTED_PROXIES).
+	TrustedProxies []*net.IPNet
+
+	// OAuth authorization server. See oauth.go in this package.
+	OAuth OAuthConfig
 }
 
 // Load reads configuration from environment variables with defaults.
@@ -202,6 +210,13 @@ func Load() (*Config, error) {
 		OllamaURL:           envOrDefault("OLLAMA_URL", ""),
 		OllamaModel:         envOrDefault("OLLAMA_MODEL", "nomic-embed-text"),
 	}
+
+	trusted, err := ParseTrustedProxies(envOrDefault("TRUSTED_PROXIES", DefaultTrustedProxies))
+	if err != nil {
+		return nil, fmt.Errorf("parsing TRUSTED_PROXIES: %w", err)
+	}
+	cfg.TrustedProxies = trusted
+	cfg.OAuth = loadOAuth(cfg.BaseURL, os.Getenv)
 
 	return cfg, nil
 }
