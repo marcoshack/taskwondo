@@ -344,7 +344,7 @@ func main() {
 	authService.SetOAuthRevoker(oauthService)
 	adminService.SetOAuthRevoker(oauthService)
 
-	clientIPs := middleware.NewClientIPResolver(cfg.TrustedProxies)
+	clientIPs := middleware.NewClientIPResolver(cfg.TrustedProxies, cfg.TrustedProxyHops)
 	oauth := handler.NewOAuthServerHandler(oauthService, clientIPs.IP)
 	authOpts := middleware.AuthOptions{OAuth: oauthService}
 	if cfg.OAuth.Enabled {

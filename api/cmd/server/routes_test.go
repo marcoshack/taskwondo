@@ -274,7 +274,7 @@ func TestBarredPathVariantsNeverServed(t *testing.T) {
 }
 
 func TestOAuthLimiter(t *testing.T) {
-	ips := middleware.NewClientIPResolver(nil)
+	ips := middleware.NewClientIPResolver(nil, 1)
 	verified := func(h string) bool { return h == "Basic good" }
 	lim := newOAuthLimiter(1, 2, ips, verified)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	do := func(remote, auth string) *httptest.ResponseRecorder {

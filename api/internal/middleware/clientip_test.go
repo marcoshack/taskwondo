@@ -22,34 +22,53 @@ func mustCIDRs(t *testing.T, cidrs ...string) []*net.IPNet {
 	return out
 }
 
+var defaultTrusted = []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"}
+
 func defaultResolver(t *testing.T) *ClientIPResolver {
-	return NewClientIPResolver(mustCIDRs(t, "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"))
+	return NewClientIPResolver(mustCIDRs(t, defaultTrusted...), 1)
 }
 
 func TestClientIPResolver(t *testing.T) {
-	ips := defaultResolver(t)
-	cases := []struct {
+	type tc struct {
 		name   string
+		hops   int
 		remote string
 		xff    []string
 		xri    string
 		want   string
-	}{
-		{"untrusted peer ignores headers", "203.0.113.7:1234", []string{"1.2.3.4"}, "5.6.7.8", "203.0.113.7"},
-		{"trusted peer, forged leftmost entry ignored", "172.18.0.5:80", []string{"6.6.6.6, 198.51.100.20"}, "", "198.51.100.20"},
-		{"walks past trusted hops", "10.0.0.2:80", []string{"198.51.100.20, 10.0.0.9, 192.168.1.1"}, "", "198.51.100.20"},
-		{"every entry trusted takes leftmost", "10.0.0.2:80", []string{"10.1.1.1, 10.2.2.2"}, "", "10.1.1.1"},
-		{"unparseable stops the walk", "10.0.0.2:80", []string{"198.51.100.20, garbage, 10.3.3.3"}, "", "10.3.3.3"},
-		{"unparseable rightmost uses peer", "10.0.0.2:80", []string{"198.51.100.20, garbage"}, "", "10.0.0.2"},
-		{"multiple header lines", "10.0.0.2:80", []string{"6.6.6.6", "198.51.100.30"}, "", "198.51.100.30"},
-		{"x-real-ip from trusted peer", "127.0.0.1:80", nil, "198.51.100.40", "198.51.100.40"},
-		{"x-real-ip ignored with xff", "127.0.0.1:80", []string{"198.51.100.41"}, "198.51.100.40", "198.51.100.41"},
-		{"trusted peer, no headers", "127.0.0.1:80", nil, "", "127.0.0.1"},
-		{"ipv6 peer", "[2001:db8::1]:443", []string{"1.1.1.1"}, "", "2001:db8::1"},
-		{"ipv6 trusted proxy", "[::1]:443", []string{"2001:db8::5"}, "", "2001:db8::5"},
-		{"entry with port", "10.0.0.2:80", []string{"198.51.100.50:1234"}, "", "198.51.100.50"},
+	}
+	cases := []tc{
+		{"untrusted peer ignores headers", 1, "203.0.113.7:1234", []string{"1.2.3.4"}, "5.6.7.8", "203.0.113.7"},
+		{"one hop, forged leftmost entry ignored", 1, "172.18.0.5:80", []string{"6.6.6.6, 198.51.100.20"}, "", "198.51.100.20"},
+		// A LAN client (private, so in a trusted range) sends a forged
+		// header through the bundled nginx: it gets its own address, not
+		// the forged one nor anything left of it.
+		{"private-range client spoofing through nginx", 1, "172.18.0.5:80", []string{"203.0.113.99, 192.168.1.50"}, "", "192.168.1.50"},
+		{"private-range client spoofing a private address", 1, "172.18.0.5:80", []string{"10.9.9.9, 192.168.1.50"}, "", "192.168.1.50"},
+		// CDN in front of nginx: nginx appends the CDN's address, the CDN
+		// appended the client's.
+		{"two hops, cdn in front of nginx", 2, "172.18.0.5:80", []string{"6.6.6.6, 198.51.100.20, 203.0.113.30"}, "", "198.51.100.20"},
+		{"two hops, single entry takes leftmost", 2, "172.18.0.5:80", []string{"198.51.100.21"}, "", "198.51.100.21"},
+		{"three hops, fewer entries takes leftmost", 3, "10.0.0.2:80", []string{"198.51.100.22, 10.0.0.9"}, "", "198.51.100.22"},
+		{"garbage chosen entry uses peer", 1, "10.0.0.2:80", []string{"198.51.100.20, garbage"}, "", "10.0.0.2"},
+		{"garbage left of the chosen entry is irrelevant", 1, "10.0.0.2:80", []string{"garbage, 198.51.100.23"}, "", "198.51.100.23"},
+		{"empty chosen entry uses peer", 1, "10.0.0.2:80", []string{"198.51.100.20, "}, "", "10.0.0.2"},
+		{"garbage leftmost with too few entries uses peer", 3, "10.0.0.2:80", []string{"nope, 198.51.100.24"}, "", "10.0.0.2"},
+		{"multiple header lines", 1, "10.0.0.2:80", []string{"6.6.6.6", "198.51.100.30"}, "", "198.51.100.30"},
+		{"multiple header lines, two hops", 2, "10.0.0.2:80", []string{"6.6.6.6, 198.51.100.31", "203.0.113.30"}, "", "198.51.100.31"},
+		{"x-real-ip from trusted peer", 1, "127.0.0.1:80", nil, "198.51.100.40", "198.51.100.40"},
+		{"unparseable x-real-ip uses peer", 1, "127.0.0.1:80", nil, "nonsense", "127.0.0.1"},
+		{"x-real-ip ignored with xff", 1, "127.0.0.1:80", []string{"198.51.100.41"}, "198.51.100.40", "198.51.100.41"},
+		{"trusted peer, no headers", 1, "127.0.0.1:80", nil, "", "127.0.0.1"},
+		{"ipv6 untrusted peer", 1, "[2001:db8::1]:443", []string{"1.1.1.1"}, "", "2001:db8::1"},
+		{"ipv6 trusted proxy", 1, "[::1]:443", []string{"2001:db8::5"}, "", "2001:db8::5"},
+		{"ipv6 entries, two hops", 2, "[fd00::2]:443", []string{"2001:db8::6, 2001:db8::7"}, "", "2001:db8::6"},
+		{"bracketed ipv6 entry with port", 1, "[fd00::2]:443", []string{"[2001:db8::8]:5555"}, "", "2001:db8::8"},
+		{"entry with port", 1, "10.0.0.2:80", []string{"198.51.100.50:1234"}, "", "198.51.100.50"},
+		{"hops below one mean one", 0, "10.0.0.2:80", []string{"6.6.6.6, 198.51.100.51"}, "", "198.51.100.51"},
 	}
 	for _, c := range cases {
+		ips := NewClientIPResolver(mustCIDRs(t, defaultTrusted...), c.hops)
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.RemoteAddr = c.remote
 		for _, v := range c.xff {

@@ -170,6 +170,20 @@ func (c *OAuthConfig) LogStartup(logger zerolog.Logger) {
 	}
 }
 
+// ParseTrustedProxyHops parses TRUSTED_PROXY_HOPS: empty means 1, otherwise
+// an integer of at least 1.
+func ParseTrustedProxyHops(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 1, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("must be an integer of at least 1, got %q", raw)
+	}
+	return n, nil
+}
+
 // ParseTrustedProxies parses a comma-separated list of CIDRs (a bare IP is
 // taken as a single-address range).
 func ParseTrustedProxies(raw string) ([]*net.IPNet, error) {

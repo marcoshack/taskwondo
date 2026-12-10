@@ -157,8 +157,35 @@ func TestLoadReadsTrustedProxiesAndOAuth(t *testing.T) {
 	if len(cfg.TrustedProxies) != 1 || cfg.TrustedProxies[0].String() != "10.9.0.0/16" || !cfg.OAuth.RemoteMCPEnabled() {
 		t.Fatalf("cfg: %+v %+v", cfg.TrustedProxies, cfg.OAuth)
 	}
+	if cfg.TrustedProxyHops != 1 {
+		t.Fatalf("default hops: %d", cfg.TrustedProxyHops)
+	}
+	t.Setenv("TRUSTED_PROXY_HOPS", "2")
+	if cfg, err = Load(); err != nil || cfg.TrustedProxyHops != 2 {
+		t.Fatalf("hops=2: %v %+v", err, cfg)
+	}
+	for _, bad := range []string{"0", "-1", "two"} {
+		t.Setenv("TRUSTED_PROXY_HOPS", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("TRUSTED_PROXY_HOPS=%q accepted", bad)
+		}
+	}
+	t.Setenv("TRUSTED_PROXY_HOPS", "")
 	t.Setenv("TRUSTED_PROXIES", "bogus")
 	if _, err := Load(); err == nil {
 		t.Fatal("bogus TRUSTED_PROXIES accepted")
+	}
+}
+
+func TestParseTrustedProxyHops(t *testing.T) {
+	for raw, want := range map[string]int{"": 1, " ": 1, "1": 1, " 3 ": 3} {
+		if got, err := ParseTrustedProxyHops(raw); err != nil || got != want {
+			t.Fatalf("%q: %d %v", raw, got, err)
+		}
+	}
+	for _, bad := range []string{"0", "-2", "1.5", "x"} {
+		if _, err := ParseTrustedProxyHops(bad); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
 	}
 }

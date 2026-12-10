@@ -86,8 +86,10 @@ type Config struct {
 	OllamaModel string // Embedding model name (default: "nomic-embed-text")
 
 	// Client IP resolution: peers in these ranges are trusted proxies whose
-	// X-Forwarded-For is believed (TRUSTED_PROXIES).
-	TrustedProxies []*net.IPNet
+	// X-Forwarded-For is believed (TRUSTED_PROXIES), TrustedProxyHops proxies'
+	// worth of it (TRUSTED_PROXY_HOPS, default 1).
+	TrustedProxies   []*net.IPNet
+	TrustedProxyHops int
 
 	// OAuth authorization server. See oauth.go in this package.
 	OAuth OAuthConfig
@@ -216,6 +218,11 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("parsing TRUSTED_PROXIES: %w", err)
 	}
 	cfg.TrustedProxies = trusted
+	hops, err := ParseTrustedProxyHops(os.Getenv("TRUSTED_PROXY_HOPS"))
+	if err != nil {
+		return nil, fmt.Errorf("parsing TRUSTED_PROXY_HOPS: %w", err)
+	}
+	cfg.TrustedProxyHops = hops
 	cfg.OAuth = loadOAuth(cfg.BaseURL, os.Getenv)
 
 	return cfg, nil
