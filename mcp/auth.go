@@ -2,24 +2,17 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"html"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
-
-// Credentials stores the Taskwondo connection info.
-type Credentials struct {
-	URL       string `json:"url"`
-	APIKey    string `json:"api_key"`
-	Namespace string `json:"namespace,omitempty"`
-}
 
 // ConfigDir returns the configuration directory path.
 func ConfigDir() string {
@@ -33,182 +26,165 @@ func ConfigDir() string {
 	return filepath.Join(home, ".config", "taskwondo")
 }
 
-// LoadCredentials reads credentials from the config file.
-func LoadCredentials() (*Credentials, error) {
-	path := filepath.Join(ConfigDir(), "credentials.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read credentials: %w", err)
-	}
-	var creds Credentials
-	if err := json.Unmarshal(data, &creds); err != nil {
-		return nil, fmt.Errorf("parse credentials: %w", err)
-	}
-	return &creds, nil
+func isWindows() bool { return runtime.GOOS == "windows" }
+
+// credentialKind says where a stdio credential came from.
+type credentialKind int
+
+const (
+	credentialEnvKey credentialKind = iota + 1
+	credentialOAuth
+	credentialLegacyKey
+	credentialExchanged
+)
+
+// localState is everything the stdio server reads to decide how to sign a
+// request, before precedence is applied.
+type localState struct {
+	configDir   string
+	envURL      string
+	envKey      string
+	envNS       string
+	creds       map[string]string // url, api_key, namespace from credentials.json
+	credsExists bool
+	tokens      *tokenFile
+	store       *tokenStore
+	// base is the canonical resolved URL ("" when none is configured).
+	base string
 }
 
-// SaveCredentials writes credentials to the config file with 0600 permissions.
-func SaveCredentials(creds *Credentials) error {
-	dir := ConfigDir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create config dir: %w", err)
+// readLocalState reads the environment, credentials.json and the token file,
+// and resolves the base URL: TASKWONDO_URL, else credentials.json's url, else
+// the token file's (an older build's logout may have deleted credentials.json).
+func readLocalState() (*localState, error) {
+	st := &localState{
+		configDir: ConfigDir(),
+		envURL:    strings.TrimSpace(os.Getenv("TASKWONDO_URL")),
+		envKey:    os.Getenv("TASKWONDO_API_KEY"),
+		envNS:     os.Getenv("TASKWONDO_NAMESPACE"),
+		creds:     map[string]string{},
 	}
-	data, err := json.MarshalIndent(creds, "", "  ")
+	st.store = newTokenStore(st.configDir)
+	raw, err := loadCredentialsRaw(st.configDir)
 	if err != nil {
-		return fmt.Errorf("marshal credentials: %w", err)
+		return nil, err
 	}
-	path := filepath.Join(dir, "credentials.json")
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		return fmt.Errorf("write credentials: %w", err)
+	if raw != nil {
+		st.credsExists = true
+		for _, k := range []string{"url", "api_key", "namespace"} {
+			st.creds[k] = rawString(raw, k)
+		}
+	}
+	if st.tokens, err = st.store.load(); err != nil {
+		return nil, err
+	}
+
+	resolved := st.envURL
+	if resolved == "" {
+		resolved = st.creds["url"]
+	}
+	if resolved == "" && st.tokens != nil {
+		resolved = st.tokens.URL
+	}
+	if resolved != "" {
+		if st.base, err = canonicalURL(resolved); err != nil {
+			return nil, fmt.Errorf("invalid Taskwondo URL %q: %w", resolved, err)
+		}
+	}
+	return st, nil
+}
+
+// tokenFileForBase is the token file when it belongs to the resolved URL; a
+// file for another server is never used, so its tokens are never sent here.
+func (st *localState) tokenFileForBase() *tokenFile {
+	if st.tokens != nil && st.base != "" && sameURL(st.tokens.URL, st.base) {
+		return st.tokens
 	}
 	return nil
 }
 
-// DeleteCredentials removes the credentials file.
-func DeleteCredentials() error {
-	path := filepath.Join(ConfigDir(), "credentials.json")
-	err := os.Remove(path)
-	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove credentials: %w", err)
+// legacyKey is credentials.json's api_key when that file's own url is the
+// resolved one: a key is never sent to another server.
+func (st *localState) legacyKey() string {
+	if st.creds["api_key"] == "" || st.base == "" || !sameURL(st.creds["url"], st.base) {
+		return ""
 	}
-	return nil
+	return st.creds["api_key"]
 }
 
-// ResolveAuth determines the API key, base URL, and namespace from env vars or credentials file.
-func ResolveAuth() (baseURL, apiKey, namespace string, err error) {
-	baseURL = os.Getenv("TASKWONDO_URL")
-	apiKey = os.Getenv("TASKWONDO_API_KEY")
-	namespace = os.Getenv("TASKWONDO_NAMESPACE")
-
-	if apiKey == "" {
-		creds, loadErr := LoadCredentials()
-		if loadErr != nil {
-			return "", "", "", loadErr
-		}
-		if creds != nil {
-			if apiKey == "" {
-				apiKey = creds.APIKey
-			}
-			if baseURL == "" {
-				baseURL = creds.URL
-			}
-			if namespace == "" {
-				namespace = creds.Namespace
-			}
-		}
+func (st *localState) namespace() string {
+	if st.envNS != "" {
+		return st.envNS
 	}
-
-	return baseURL, apiKey, namespace, nil
+	return st.creds["namespace"]
 }
 
-// stdioCredentials resolves the local user's credentials for each tool call.
-type stdioCredentials struct{}
+// stdioCredentials applies the credential precedence of docs/specs/oauth.md:
+//  1. TASKWONDO_API_KEY, non-empty; OAuth is not attempted.
+//  2. The token file for the resolved URL, when it holds tokens.
+//  3. The same file signed out: the legacy key is not used.
+//  4. credentials.json's api_key, only without a token file for the URL and
+//     when the file's own url is the resolved one.
+//  5. Not signed in.
+type stdioCredentials struct {
+	httpc *http.Client
+}
 
-func (stdioCredentials) resolve(_ context.Context) (*apiCredentials, error) {
-	baseURL, apiKey, namespace, err := ResolveAuth()
+func newStdioCredentials() *stdioCredentials {
+	return &stdioCredentials{httpc: &http.Client{Timeout: 30 * time.Second}}
+}
+
+func (c *stdioCredentials) resolve(_ context.Context) (*apiCredentials, error) {
+	st, err := readLocalState()
 	if err != nil {
 		return nil, fmt.Errorf("authentication error: %w", err)
 	}
-	if baseURL == "" {
-		return nil, fmt.Errorf("TASKWONDO_URL not set. Set the environment variable or run the login tool first")
+	if st.base == "" {
+		return nil, errors.New("TASKWONDO_URL not set. Set the environment variable or run the login tool first")
 	}
-	if apiKey == "" {
-		return nil, fmt.Errorf("not authenticated. Set TASKWONDO_API_KEY environment variable or run the login tool")
+	out := &apiCredentials{baseURL: st.base, defaultNamespace: st.namespace()}
+	if st.envKey != "" {
+		out.tokens, out.kind = staticToken{value: secret(st.envKey)}, credentialEnvKey
+		return out, nil
 	}
-	return &apiCredentials{baseURL: baseURL, tokens: staticToken{value: secret(apiKey)}, defaultNamespace: namespace}, nil
+	if tf := st.tokenFileForBase(); tf != nil {
+		if !tf.hasTokens() {
+			return nil, errNotSignedIn
+		}
+		httpc := c.httpc
+		if httpc == nil {
+			httpc = &http.Client{Timeout: 30 * time.Second}
+		}
+		out.tokens, out.kind = newOAuthTokenSource(st.store, st.base, tf, httpc), credentialOAuth
+		return out, nil
+	}
+	if key := st.legacyKey(); key != "" {
+		out.tokens, out.kind = staticToken{value: secret(key)}, credentialLegacyKey
+		return out, nil
+	}
+	return nil, errNotSignedIn
 }
 
-// BrowserLogin starts the browser-based login flow.
-// It starts a temporary HTTP server, opens the browser to the Taskwondo authorize page,
-// and waits for the callback with the API key.
-func BrowserLogin(baseURL string) (*Credentials, error) {
-	// Find a free port
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, fmt.Errorf("listen: %w", err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
+// --- browser ---
 
-	resultCh := make(chan *callbackResult, 1)
+// browserOpener opens a URL in the user's browser.
+type browserOpener func(string) error
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		theme := q.Get("theme")
-		brand := q.Get("brand")
-		if brand == "" {
-			brand = "Taskwondo"
-		}
-
-		if errMsg := q.Get("error"); errMsg != "" {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			fmt.Fprint(w, renderCallbackPage(theme, brand, "error", errMsg))
-			resultCh <- &callbackResult{err: fmt.Errorf("authorization denied: %s", errMsg)}
-			return
-		}
-		key := q.Get("key")
-		if key == "" {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			fmt.Fprint(w, renderCallbackPage(theme, brand, "error", "No API key received."))
-			resultCh <- &callbackResult{err: fmt.Errorf("no API key received")}
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, renderCallbackPage(theme, brand, "success", ""))
-		resultCh <- &callbackResult{apiKey: key}
-	})
-
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(listener)
-
-	// Open browser
-	authURL := fmt.Sprintf("%s/auth/cli/authorize?callback_port=%d&client_name=claude-code", baseURL, port)
-	if err := openBrowser(authURL); err != nil {
-		srv.Close()
-		return nil, fmt.Errorf("open browser: %w (please visit manually: %s)", err, authURL)
-	}
-
-	// Wait for callback (timeout after 5 minutes)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	var result *callbackResult
-	select {
-	case result = <-resultCh:
-	case <-ctx.Done():
-		srv.Close()
-		return nil, fmt.Errorf("login timed out after 5 minutes")
-	}
-
-	srv.Close()
-
-	if result.err != nil {
-		return nil, result.err
-	}
-
-	creds := &Credentials{
-		URL:    baseURL,
-		APIKey: result.apiKey,
-	}
-	if err := SaveCredentials(creds); err != nil {
-		return nil, fmt.Errorf("save credentials: %w", err)
-	}
-	return creds, nil
+func withBrowser(ctx context.Context, open browserOpener) context.Context {
+	return context.WithValue(ctx, ctxKeyBrowser, open)
 }
 
-type callbackResult struct {
-	apiKey string
-	err    error
+func browserFrom(ctx context.Context) browserOpener {
+	if open, ok := ctx.Value(ctxKeyBrowser).(browserOpener); ok {
+		return open
+	}
+	return openBrowser
 }
 
 func openBrowser(url string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "linux":
-		// Check for WSL
 		if isWSL() {
 			cmd = exec.Command("cmd.exe", "/c", "start", url)
 		} else {
@@ -229,136 +205,56 @@ func isWSL() bool {
 	if err != nil {
 		return false
 	}
-	return len(data) > 0 && (contains(string(data), "microsoft") || contains(string(data), "WSL"))
+	s := string(data)
+	return strings.Contains(s, "microsoft") || strings.Contains(s, "WSL")
 }
 
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && searchString(s, substr)
-}
+// --- legacy CLI consent flow ---
 
-func searchString(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
+// legacyBrowserLogin is the flow for servers without OAuth: the CLI consent
+// page mints a permanent API key and redirects it to the loopback listener.
+// The listener's pages are static and reflect nothing from the request.
+func legacyBrowserLogin(ctx context.Context, base string, open browserOpener) (string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", fmt.Errorf("listen: %w", err)
 	}
-	return false
-}
+	port := ln.Addr().(*net.TCPAddr).Port
 
-// renderCallbackPage returns a self-contained HTML page styled to match the Taskwondo app.
-// status is "success" or "error". For errors, msg contains the error description.
-func renderCallbackPage(theme, brand, status, msg string) string {
-	brand = html.EscapeString(brand)
-	msg = html.EscapeString(msg)
-	isDark := theme == "dark"
+	results := make(chan authorizationResult, 1)
+	deliver := newOneShot(results)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		var res authorizationResult
+		page := pageSignedIn
+		switch {
+		case q.Get("error") != "":
+			res.err = errors.New("authorization denied")
+			page = pageSignInFailed
+		case q.Get("key") == "":
+			res.err = errors.New("no API key received")
+			page = pageSignInFailed
+		default:
+			res.code = q.Get("key")
+		}
+		deliver(w, res, page)
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	defer shutdownSoon(srv)
 
-	// Colors matching the app's Tailwind theme
-	var bgColor, cardBg, cardBorder, titleColor, subtitleColor, iconColor, iconBg string
-	if isDark {
-		bgColor = "#111827"       // gray-900
-		cardBg = "#1f2937"        // gray-800
-		cardBorder = "#374151"    // gray-700
-		titleColor = "#f3f4f6"    // gray-100
-		subtitleColor = "#9ca3af" // gray-400
-	} else {
-		bgColor = "#f9fafb" // gray-50
-		cardBg = "#ffffff"
-		cardBorder = "#e5e7eb"    // gray-200
-		titleColor = "#111827"    // gray-900
-		subtitleColor = "#6b7280" // gray-500
-	}
-
-	var icon, heading, subtitle string
-	if status == "success" {
-		if isDark {
-			iconColor = "#34d399" // green-400
-			iconBg = "rgba(16, 185, 129, 0.1)"
-		} else {
-			iconColor = "#059669" // green-600
-			iconBg = "rgba(16, 185, 129, 0.1)"
-		}
-		icon = `<svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="` + iconColor + `" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>`
-		heading = "You're all set!"
-		subtitle = "You are now logged in. You can close this tab."
-	} else {
-		if isDark {
-			iconColor = "#f87171" // red-400
-			iconBg = "rgba(239, 68, 68, 0.1)"
-		} else {
-			iconColor = "#dc2626" // red-600
-			iconBg = "rgba(239, 68, 68, 0.1)"
-		}
-		icon = `<svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="` + iconColor + `" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>`
-		heading = "Authorization failed"
-		if msg != "" {
-			subtitle = msg
-		} else {
-			subtitle = "Something went wrong. Please try again."
-		}
+	authURL := fmt.Sprintf("%s/auth/cli/authorize?callback_port=%d&client_name=claude-code", base, port)
+	if err := open(authURL); err != nil {
+		return "", fmt.Errorf("open browser: %w (please visit manually: %s)", err, authURL)
 	}
 
-	return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>` + heading + ` — ` + brand + `</title>
-<style>
-  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    background-color: ` + bgColor + `;
-    min-height: 100vh;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 1rem;
-  }
-  .card {
-    background: ` + cardBg + `;
-    border: 1px solid ` + cardBorder + `;
-    border-radius: 0.5rem;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-    padding: 2.5rem 2rem;
-    max-width: 28rem;
-    width: 100%;
-    text-align: center;
-  }
-  .icon-wrap {
-    width: 5rem;
-    height: 5rem;
-    margin: 0 auto 1.5rem;
-    border-radius: 50%;
-    background: ` + iconBg + `;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  h1 {
-    color: ` + titleColor + `;
-    font-size: 1.25rem;
-    font-weight: 600;
-    margin-bottom: 0.5rem;
-  }
-  .subtitle {
-    color: ` + subtitleColor + `;
-    font-size: 0.875rem;
-    line-height: 1.5;
-  }
-  .brand {
-    color: ` + subtitleColor + `;
-    font-size: 0.75rem;
-    margin-top: 1.5rem;
-  }
-</style>
-</head>
-<body>
-  <div class="card">
-    <div class="icon-wrap">` + icon + `</div>
-    <h1>` + heading + `</h1>
-    <p class="subtitle">` + subtitle + `</p>
-    <p class="brand">` + brand + `</p>
-  </div>
-</body>
-</html>`
+	waitCtx, cancel := context.WithTimeout(ctx, loginTimeout)
+	defer cancel()
+	select {
+	case res := <-results:
+		return res.code, res.err
+	case <-waitCtx.Done():
+		return "", errors.New("login timed out after 5 minutes")
+	}
 }

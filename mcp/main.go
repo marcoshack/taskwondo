@@ -20,7 +20,7 @@ func main() {
 func run(args []string, stderr io.Writer) int {
 	switch {
 	case len(args) == 0:
-		s := newMCPServer(modeStdio, &toolSession{}, stdioCredentials{})
+		s := newMCPServer(modeStdio, &toolSession{}, newStdioCredentials())
 		if err := server.ServeStdio(s); err != nil {
 			fmt.Fprintf(stderr, "Server error: %v\n", err)
 			return 1

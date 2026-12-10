@@ -125,7 +125,7 @@ func stdioServerFor(t *testing.T, api *fakeAPI, session *toolSession) *server.MC
 	t.Setenv("TASKWONDO_API_KEY", "twk_test")
 	t.Setenv("TASKWONDO_NAMESPACE", "")
 	t.Setenv("TASKWONDO_CONFIG_DIR", t.TempDir())
-	return newMCPServer(modeStdio, session, stdioCredentials{})
+	return newMCPServer(modeStdio, session, newStdioCredentials())
 }
 
 func TestNamespaceArgumentOverridesActiveNamespace(t *testing.T) {

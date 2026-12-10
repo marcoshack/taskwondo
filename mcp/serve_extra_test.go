@@ -29,7 +29,7 @@ func TestExchangeCachesAreBounded(t *testing.T) {
 	if _, ok := e.cache[hashSubject("0")]; ok {
 		t.Fatal("soonest-expiring entry kept")
 	}
-	if _, ok := e.cache[hashSubject(fmt.Sprint(exchangeCacheMax + 9))]; !ok {
+	if _, ok := e.cache[hashSubject(fmt.Sprint(exchangeCacheMax+9))]; !ok {
 		t.Fatal("newest entry evicted")
 	}
 	// Expired entries are evicted before live ones.

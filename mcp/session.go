@@ -46,6 +46,8 @@ func (s staticToken) Token(context.Context) (string, error) { return string(s.va
 
 func (s staticToken) Unauthorized(context.Context, string) error { return errNoRetry }
 
+func (s staticToken) Format(f fmt.State, _ rune) { fmt.Fprintf(f, "staticToken{%s}", s.value) }
+
 // errNoRetry tells the API client to report the original 401.
 var errNoRetry = errors.New("credential cannot be renewed")
 
@@ -55,6 +57,7 @@ type apiCredentials struct {
 	baseURL          string
 	tokens           tokenSource
 	defaultNamespace string
+	kind             credentialKind
 }
 
 // credentialResolver produces the credentials for one tool call. In stdio mode
@@ -95,6 +98,7 @@ const (
 	ctxKeySession
 	ctxKeyNamespaceArg
 	ctxKeyServeInfo
+	ctxKeyBrowser
 )
 
 func withMode(ctx context.Context, m toolMode) context.Context {

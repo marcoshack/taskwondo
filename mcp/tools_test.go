@@ -94,7 +94,7 @@ func useServer(t *testing.T, srv *relationServer) context.Context {
 func stdioToolContext(session *toolSession) context.Context {
 	ctx := withMode(context.Background(), modeStdio)
 	ctx = withSession(ctx, session)
-	return withCredentials(ctx, stdioCredentials{})
+	return withCredentials(ctx, newStdioCredentials())
 }
 
 func toolRequest(args map[string]any) mcp.CallToolRequest {

@@ -77,7 +77,11 @@ func newTokenExchanger(apiURL string, clientSecret secret, log zerolog.Logger) *
 		tokenURL: strings.TrimRight(apiURL, "/") + "/api/v1/oauth/token",
 		clientID: remoteClientID,
 		secret:   clientSecret,
-		http:     &http.Client{Timeout: exchangeHTTPTimeout},
+		// Never follow a redirect: the request carries the client secret.
+		http: &http.Client{
+			Timeout:       exchangeHTTPTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 		log:      log,
 		now:      time.Now,
 		cache:    map[subjectKey]cachedExchange{},
@@ -342,5 +346,5 @@ type exchangedCredentials struct {
 }
 
 func (c exchangedCredentials) resolve(context.Context) (*apiCredentials, error) {
-	return &apiCredentials{baseURL: c.apiURL, tokens: c.source}, nil
+	return &apiCredentials{baseURL: c.apiURL, tokens: c.source, kind: credentialExchanged}, nil
 }
