@@ -26,11 +26,48 @@ services:
       - STORAGE_BUCKET=${MINIO_BUCKET:-taskwondo-attachments}
       - NATS_URL=nats://nats:4222
       - OLLAMA_URL=http://ollama:11434
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     restart: unless-stopped
     deploy:
       resources:
         limits:
           memory: 512M
+
+  # Remote MCP server (Streamable HTTP at /mcp) for hosted connectors such as
+  # Claude.ai and ChatGPT. Opt-in: enable with COMPOSE_PROFILES=remote-mcp and
+  # OAUTH_MCP_CLIENT_SECRET in .env (install.sh asks). It never loads .env, so it
+  # holds no database, storage or JWT secret — only its own client secret.
+  mcp:
+    image: ghcr.io/marcoshack/taskwondo/mcp:${IMAGE_TAG:-latest}
+    build:
+      context: ./mcp
+      dockerfile: ../docker/Dockerfile.mcp
+      args:
+        - GOPROXY
+        - VERSION=${MCP_VERSION:-dev}
+    profiles: ["remote-mcp"]
+    # No ${VAR:?} guards here: Compose interpolates services of inactive
+    # profiles too, so a guard would break `docker compose up` on every install
+    # that leaves the profile off. The container refuses to start instead when
+    # BASE_URL or the secret is missing or malformed.
+    environment:
+      - TASKWONDO_API_URL=http://api:8080
+      - TASKWONDO_MCP_RESOURCE_URL=${BASE_URL:-}/mcp
+      - TASKWONDO_MCP_ISSUER=${BASE_URL:-}
+      - TASKWONDO_MCP_CLIENT_SECRET=${OAUTH_MCP_CLIENT_SECRET:-}
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
 
   web:
     image: ghcr.io/marcoshack/taskwondo/web:${IMAGE_TAG:-latest}

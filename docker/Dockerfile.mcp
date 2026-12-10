@@ -1,0 +1,39 @@
+FROM golang:1.25-alpine AS builder
+
+RUN apk add --no-cache git
+
+WORKDIR /src
+
+ARG GOPROXY
+ENV GOPROXY=${GOPROXY}
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+# The version the binary reports in its User-Agent (taskwondo-mcp/<version>).
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /bin/taskwondo-mcp .
+
+# Alpine rather than a shell-less base: the HEALTHCHECK below needs busybox
+# wget, and it matches the api and worker images.
+FROM alpine:3.20
+
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -S -g 10001 taskwondo \
+    && adduser -S -D -H -u 10001 -G taskwondo taskwondo
+
+COPY --from=builder /bin/taskwondo-mcp /bin/taskwondo-mcp
+
+USER taskwondo:taskwondo
+
+EXPOSE 8090
+
+# /healthz is liveness only and never calls the API. The port follows
+# TASKWONDO_MCP_ADDR (default :8090) so an operator who moves it keeps a
+# working check.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD addr="${TASKWONDO_MCP_ADDR:-:8090}"; wget -q -O /dev/null "http://127.0.0.1:${addr##*:}/healthz" || exit 1
+
+ENTRYPOINT ["/bin/taskwondo-mcp", "serve"]
