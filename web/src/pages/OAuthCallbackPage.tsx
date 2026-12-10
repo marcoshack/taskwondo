@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { useAuth } from '@/contexts/AuthContext'
 import { oauthCallback } from '@/api/auth'
 import { Spinner } from '@/components/ui/Spinner'
+import { safeNextPath } from '@/utils/safeNext'
 
 export function OAuthCallbackPage() {
   const { t } = useTranslation()
@@ -29,9 +30,11 @@ export function OAuthCallbackPage() {
     oauthCallback(provider, code, state)
       .then(({ token, user }) => {
         loginWithToken(token, user)
-        const next = sessionStorage.getItem('taskwondo_oauth_next')
+        // Set by LoginPage before leaving for the provider. Re-checked here:
+        // sessionStorage is writable by anything running on this origin.
+        const next = safeNextPath(sessionStorage.getItem('taskwondo_oauth_next'))
         sessionStorage.removeItem('taskwondo_oauth_next')
-        if (next && next.startsWith('/') && !next.startsWith('//')) {
+        if (next) {
           navigate(next, { replace: true })
           return
         }

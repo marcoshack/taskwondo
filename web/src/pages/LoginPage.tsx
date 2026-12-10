@@ -11,6 +11,7 @@ import { useBrand } from '@/contexts/BrandContext'
 import { usePublicSettings } from '@/hooks/useSystemSettings'
 import { PoweredByFooter } from '@/components/PoweredByFooter'
 import type { AuthProviders } from '@/api/auth'
+import { safeNextPath, withNext } from '@/utils/safeNext'
 
 const OAUTH_PROVIDERS: Record<string, { icon: React.ReactNode }> = {
   google: {
@@ -55,8 +56,10 @@ const OAUTH_NEXT_KEY = 'taskwondo_oauth_next'
 export function LoginPage() {
   const { t } = useTranslation()
   const { brandName } = useBrand()
-  const { user, login } = useAuth()
+  const { user, login, forcePasswordChange } = useAuth()
   const [searchParams] = useSearchParams()
+  // Where to go after signing in. Only a same-origin path is ever honoured.
+  const next = safeNextPath(searchParams.get('next'))
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
@@ -69,8 +72,12 @@ export function LoginPage() {
   }, [])
 
   if (user) {
-    const next = searchParams.get('next')
-    if (next && next.startsWith('/') && !next.startsWith('//')) {
+    // A temporary password is replaced first; `next` rides along so the user
+    // still lands where they were going (e.g. an app's consent page).
+    if (forcePasswordChange) {
+      return <Navigate to={withNext('/change-password', next)} replace />
+    }
+    if (next) {
       return <Navigate to={next} replace />
     }
     const pendingInvite = localStorage.getItem(PENDING_INVITE_KEY)
@@ -99,8 +106,9 @@ export function LoginPage() {
 
   const handleOAuthLogin = async (provider: string) => {
     try {
-      const next = searchParams.get('next')
-      if (next && next.startsWith('/') && !next.startsWith('//')) {
+      // The provider round trip leaves this tab, so `next` waits in
+      // sessionStorage; OAuthCallbackPage re-validates it on the way back.
+      if (next) {
         sessionStorage.setItem(OAUTH_NEXT_KEY, next)
       } else {
         sessionStorage.removeItem(OAUTH_NEXT_KEY)
@@ -175,7 +183,7 @@ export function LoginPage() {
               <p className="text-center text-sm text-gray-600 dark:text-gray-400">
                 {t('login.noAccount')}{' '}
                 <Link
-                  to="/register"
+                  to={withNext('/register', next)}
                   className="text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
                 >
                   {t('login.createAccount')}

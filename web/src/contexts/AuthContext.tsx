@@ -11,6 +11,8 @@ interface AuthContextValue {
   login: (email: string, password: string) => Promise<void>
   loginWithToken: (token: string, user: User) => void
   clearForcePasswordChange: (newToken: string) => void
+  /** The server said this account must change its password before going on. */
+  requirePasswordChange: () => void
   updateUser: (user: User) => void
   logout: () => void
 }
@@ -54,6 +56,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setForcePasswordChange(false)
   }, [])
 
+  const requirePasswordChange = useCallback(() => {
+    setForcePasswordChange(true)
+  }, [])
+
   const updateUser = useCallback((updatedUser: User) => {
     setUser(updatedUser)
   }, [])
@@ -65,7 +71,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   return (
-    <AuthContext.Provider value={{ user, isLoading, forcePasswordChange, login, loginWithToken, clearForcePasswordChange, updateUser, logout }}>
+    <AuthContext.Provider value={{ user, isLoading, forcePasswordChange, login, loginWithToken, clearForcePasswordChange, requirePasswordChange, updateUser, logout }}>
       {children}
     </AuthContext.Provider>
   )
