@@ -448,7 +448,12 @@ Settled on 2026-12-09, from a security review before implementation.
 - **Input bounds**: `code_challenge` 43 to 128 base64url characters, `code_verifier` per RFC 7636, `state` at most 1024 bytes.
 - **Redirect URIs** have lowercase ASCII hosts (IDNs as punycode), no userinfo, no fragment, no trailing dot; loopback candidates included.
 - **Code reuse** revokes the session a successful redemption created; a code burned by a failed check revokes nothing on reuse.
-- **Client IP** for every rate limiter is read right to left through `X-Forwarded-For`, trusting only `TRUSTED_PROXIES`.
+- **Client IP** for every rate limiter: from a peer in `TRUSTED_PROXIES`, the entry `TRUSTED_PROXY_HOPS` (default `1`) positions from the right of `X-Forwarded-For`, i.e. the address the nearest proxy saw. Skipping every trusted entry instead would let a client on a private network choose its own address.
+- **The consent decision names the user the page showed** (`user_id`); a different signed-in user (another tab) is `409` (`oauth_account_changed`).
+- **No automatic off-site redirect**: an error that must go back to a dynamically registered, non-loopback client is shown on the page with a "Return to <host>" button instead of a navigation (RFC 9700 section 4.11.2), so anonymous registration can't turn the consent page into a redirector.
+- **Connector tokens never carry instance-admin power**: an OAuth principal from a non-first-party client (and every exchanged token) acts with the regular user role; first-party clients keep the user's role, as a `CLI:` key does.
+- **Discovery**: only a `404`, a non-JSON or mismatched answer, or endpoints outside the issuer's origin mean "legacy"; a `5xx`, `429` or network error is a retryable error, so a deploy can't silently downgrade a user to a permanent key. The MCP client opens the browser without a shell, and its token and revoke requests do not follow redirects.
+- **`OAUTH_SERVER_ENABLED`** accepts `false`/`0`/`no`/`off`.
 
 # Settled questions
 

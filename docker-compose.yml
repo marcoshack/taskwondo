@@ -60,6 +60,12 @@ services:
       - TASKWONDO_MCP_RESOURCE_URL=${BASE_URL:-}/mcp
       - TASKWONDO_MCP_ISSUER=${BASE_URL:-}
       - TASKWONDO_MCP_CLIENT_SECRET=${OAUTH_MCP_CLIENT_SECRET:-}
+      - TASKWONDO_MCP_TRUSTED_PROXIES=${TASKWONDO_MCP_TRUSTED_PROXIES:-127.0.0.0/8,::1/128,172.16.0.0/12}
+      - TASKWONDO_MCP_TRUSTED_PROXY_HOPS=${TASKWONDO_MCP_TRUSTED_PROXY_HOPS:-1}
+      - TASKWONDO_MCP_MAX_CONCURRENT_ATTACHMENTS=${TASKWONDO_MCP_MAX_CONCURRENT_ATTACHMENTS:-2}
+      # A soft heap target under the 256M limit below, so the Go runtime
+      # collects harder before the kernel would kill the container.
+      - GOMEMLIMIT=200MiB
     depends_on:
       api:
         condition: service_healthy

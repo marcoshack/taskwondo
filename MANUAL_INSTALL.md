@@ -255,7 +255,9 @@ with `/opt/taskwondo/mcp.env` (mode `0600`) holding `TASKWONDO_MCP_CLIENT_SECRET
 | `TASKWONDO_MCP_CLIENT_SECRET` | required | Equal to the API's `OAUTH_MCP_CLIENT_SECRET`; missing or malformed refuses startup |
 | `TASKWONDO_MCP_ADDR` | `:8090` | Listen address |
 | `TASKWONDO_MCP_RATE_LIMIT` / `_BURST` | `300` / `60` | Requests per minute per client IP on `/mcp` |
-| `TASKWONDO_MCP_TRUSTED_PROXIES` | `172.16.0.0/12` | CIDRs whose `X-Forwarded-For` it believes (Docker's private range by default); outside Docker, your proxy's address |
+| `TASKWONDO_MCP_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128,172.16.0.0/12` | CIDRs whose `X-Forwarded-For` it believes (loopback and Docker's private range by default); outside Docker, your proxy's address |
+| `TASKWONDO_MCP_TRUSTED_PROXY_HOPS` | `1` | Trusted proxies in front of it; the client is the entry this many positions from the right of `X-Forwarded-For` |
+| `TASKWONDO_MCP_MAX_CONCURRENT_ATTACHMENTS` | `2` | Attachment uploads and downloads (and other large requests) handled at once; the rest wait up to 30 s, bounding memory |
 | `TASKWONDO_MCP_MAX_ATTACHMENT_BYTES` | `10485760` | Largest attachment moved inline through the upload and download tools |
 
 | Variable (API) | Default | Meaning |
@@ -300,6 +302,6 @@ Remove `remote-mcp` from `COMPOSE_PROFILES`, unset `OAUTH_MCP_CLIENT_SECRET`, th
 
 ## 10. Client IP behind proxies (`TRUSTED_PROXIES`)
 
-The API's rate limits (sign-in, OAuth, invites) are per client IP. It believes `X-Forwarded-For` only from proxies listed in `TRUSTED_PROXIES` (comma-separated CIDRs; default `127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7`, which covers the nginx container and a proxy on the same host or LAN). It walks the header right to left and takes the first address that is not a trusted proxy, so a client cannot choose its own IP by sending the header itself. `X-Real-IP` is used only from a trusted peer that sent no `X-Forwarded-For`.
+The API's rate limits (sign-in, OAuth, invites) are per client IP. It believes `X-Forwarded-For` only from proxies listed in `TRUSTED_PROXIES` (comma-separated CIDRs; default `127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7`, which covers the nginx container and a proxy on the same host or LAN). From a trusted peer it takes the entry `TRUSTED_PROXY_HOPS` positions from the right of the header (default `1`: the address the bundled nginx saw), so a client cannot choose its own IP by sending the header itself — not even from a private address. `X-Real-IP` is used only from a trusted peer that sent no `X-Forwarded-For`.
 
-If another proxy, load balancer or CDN with public addresses sits in front of nginx, **add its ranges to `TRUSTED_PROXIES`**; otherwise its address is taken as the client, and every user behind it shares one rate-limit bucket. Trust only ranges you control or that the provider publishes: a trusted range can claim any client address.
+If another proxy, load balancer or CDN sits in front of nginx, **set `TRUSTED_PROXY_HOPS=2`** (one more per additional proxy) and add its ranges to `TRUSTED_PROXIES`; otherwise its address is taken as the client, and every user behind it shares one rate-limit bucket. Trust only ranges you control or that the provider publishes: a trusted range can claim any client address.
