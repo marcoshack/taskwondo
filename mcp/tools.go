@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -24,98 +23,7 @@ func parseDisplayID(displayID string) (string, int, error) {
 	return parts[0], num, nil
 }
 
-// activeNamespace holds the currently active namespace slug for the session.
-// Empty string or "default" means the default namespace (path prefix /default).
-var activeNamespace string
-
-// getClient returns a configured API client, or an error tool result if not authenticated.
-func getClient() (*Client, error) {
-	baseURL, apiKey, namespace, err := ResolveAuth()
-	if err != nil {
-		return nil, fmt.Errorf("authentication error: %w", err)
-	}
-	if baseURL == "" {
-		return nil, fmt.Errorf("TASKWONDO_URL not set. Set the environment variable or run the login tool first")
-	}
-	if apiKey == "" {
-		return nil, fmt.Errorf("not authenticated. Set TASKWONDO_API_KEY environment variable or run the login tool")
-	}
-	// Session-level override takes precedence
-	ns := namespace
-	if activeNamespace != "" {
-		ns = activeNamespace
-	}
-	return NewClient(baseURL, apiKey, ns), nil
-}
-
-// getClientForDisplayID returns a client with the namespace resolved from the display ID.
-// It uses the search endpoint to find which namespace the work item belongs to,
-// then sets the client's namespace accordingly.
-//
-// When the same display ID exists in multiple namespaces, the function returns a
-// non-empty prompt string asking the user to select a namespace via set_namespace.
-// Callers should check the prompt first and return it as a tool result text if set.
-func getClientForDisplayID(displayID string) (client *Client, projectKey string, itemNumber int, prompt string, err error) {
-	client, err = getClient()
-	if err != nil {
-		return nil, "", 0, "", err
-	}
-	projectKey, itemNumber, err = parseDisplayID(displayID)
-	if err != nil {
-		return nil, "", 0, "", err
-	}
-	// If the user explicitly set a namespace, use it without searching
-	if activeNamespace != "" {
-		return client, projectKey, itemNumber, "", nil
-	}
-	results, err := client.Search(displayID, "work_item", 5)
-	if err == nil {
-		// Collect all matching namespaces
-		var matches []SearchResult
-		for _, r := range results {
-			if r.ProjectKey == projectKey && r.ItemNumber != nil && *r.ItemNumber == itemNumber {
-				matches = append(matches, r)
-			}
-		}
-		if len(matches) == 1 {
-			client.namespace = matches[0].NamespaceSlug
-		} else if len(matches) > 1 {
-			// Multiple namespaces contain this display ID — ask the user to choose
-			var namespaces []string
-			for _, m := range matches {
-				namespaces = append(namespaces, m.NamespaceSlug)
-			}
-			prompt = fmt.Sprintf(
-				"Found %s in multiple namespaces: %s. "+
-					"Please use the set_namespace tool to select which namespace you want to work with, "+
-					"then retry your request.",
-				displayID, strings.Join(namespaces, ", "),
-			)
-			return nil, "", 0, prompt, nil
-		}
-	}
-	return client, projectKey, itemNumber, "", nil
-}
-
 // --- Tool definitions ---
-
-func whoamiTool() mcp.Tool {
-	return mcp.NewTool("whoami",
-		mcp.WithDescription("Show the currently authenticated Taskwondo user and instance URL"),
-	)
-}
-
-func loginTool() mcp.Tool {
-	return mcp.NewTool("login",
-		mcp.WithDescription("Log in to Taskwondo via browser-based authorization flow. Opens a browser window for the user to authorize access."),
-	)
-}
-
-func logoutTool() mcp.Tool {
-	return mcp.NewTool("logout",
-		mcp.WithDescription("Log out from Taskwondo by clearing stored credentials"),
-	)
-}
 
 func getWorkItemTool() mcp.Tool {
 	return mcp.NewTool("get_work_item",
@@ -234,15 +142,6 @@ func listAttachmentsTool() mcp.Tool {
 	)
 }
 
-func uploadAttachmentTool() mcp.Tool {
-	return mcp.NewTool("upload_attachment",
-		mcp.WithDescription("Upload a file attachment to a work item"),
-		mcp.WithString("display_id", mcp.Required(), mcp.Description("Work item display ID, e.g. TF-141")),
-		mcp.WithString("file_path", mcp.Required(), mcp.Description("Absolute path to the local file to upload")),
-		mcp.WithString("comment", mcp.Description("Optional comment describing the attachment")),
-	)
-}
-
 func logTimeTool() mcp.Tool {
 	return mcp.NewTool("log_time",
 		mcp.WithDescription("Log a time entry on a work item. Used to track time spent working on tasks."),
@@ -281,63 +180,13 @@ func deleteTimeEntryTool() mcp.Tool {
 
 // --- Tool handlers ---
 
-func handleWhoami(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	user, err := client.GetMe()
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to get user info: %v", err)), nil
-	}
-
-	baseURL, _, _, _ := ResolveAuth()
-	nsInfo := ""
-	if activeNamespace != "" && activeNamespace != "default" {
-		nsInfo = fmt.Sprintf("\nActive namespace: %s", activeNamespace)
-	}
-	result := fmt.Sprintf("Logged in as: %s (%s)\nRole: %s\nInstance: %s%s",
-		user.DisplayName, user.Email, user.GlobalRole, baseURL, nsInfo)
-	return mcp.NewToolResultText(result), nil
-}
-
-func handleLogin(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	baseURL, _, _, _ := ResolveAuth()
-	if baseURL == "" {
-		return mcp.NewToolResultError("TASKWONDO_URL environment variable is required for login"), nil
-	}
-
-	creds, err := BrowserLogin(baseURL)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Login failed: %v", err)), nil
-	}
-
-	// Verify the key works
-	client := NewClient(creds.URL, creds.APIKey, "")
-	user, err := client.GetMe()
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Login succeeded but verification failed: %v", err)), nil
-	}
-
-	return mcp.NewToolResultText(fmt.Sprintf("Successfully logged in as %s (%s)\nCredentials saved to %s",
-		user.DisplayName, user.Email, ConfigDir())), nil
-}
-
-func handleLogout(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if err := DeleteCredentials(); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to clear credentials: %v", err)), nil
-	}
-	return mcp.NewToolResultText("Logged out. Credentials removed."), nil
-}
-
-func handleGetWorkItem(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleGetWorkItem(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -353,8 +202,8 @@ func handleGetWorkItem(_ context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	return mcp.NewToolResultText(formatWorkItemWithClient(item, client)), nil
 }
 
-func handleListWorkItems(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleListWorkItems(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -404,8 +253,8 @@ func handleListWorkItems(_ context.Context, request mcp.CallToolRequest) (*mcp.C
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleCreateWorkItem(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleCreateWorkItem(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -443,13 +292,13 @@ func handleCreateWorkItem(_ context.Context, request mcp.CallToolRequest) (*mcp.
 		item.DisplayID, item.Title, formatWorkItemWithClient(item, client))), nil
 }
 
-func handleUpdateWorkItem(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleUpdateWorkItem(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -532,7 +381,7 @@ func commentVisibility(internal bool) string {
 	return "public"
 }
 
-func handleAddComment(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleAddComment(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -542,7 +391,7 @@ func handleAddComment(_ context.Context, request mcp.CallToolRequest) (*mcp.Call
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -563,13 +412,13 @@ func handleAddComment(_ context.Context, request mcp.CallToolRequest) (*mcp.Call
 	return mcp.NewToolResultText(fmt.Sprintf("Comment added to %s (id: %s)", displayID, comment.ID)), nil
 }
 
-func handleListComments(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleListComments(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -598,8 +447,8 @@ func handleListComments(_ context.Context, request mcp.CallToolRequest) (*mcp.Ca
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleListProjects(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleListProjects(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -626,8 +475,8 @@ func handleListProjects(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallTool
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleGetProject(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleGetProject(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -652,8 +501,8 @@ func handleGetProject(_ context.Context, request mcp.CallToolRequest) (*mcp.Call
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleListStatuses(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleListStatuses(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -680,47 +529,13 @@ func handleListStatuses(_ context.Context, request mcp.CallToolRequest) (*mcp.Ca
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleUploadAttachment(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	displayID, err := request.RequireString("display_id")
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	filePath, err := request.RequireString("file_path")
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	if prompt != "" {
-		return mcp.NewToolResultText(prompt), nil
-	}
-
-	if _, err := os.Stat(filePath); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("File not found: %v", err)), nil
-	}
-
-	comment := request.GetString("comment", "")
-
-	attachment, err := client.UploadAttachment(projectKey, itemNumber, filePath, comment)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to upload attachment: %v", err)), nil
-	}
-
-	return mcp.NewToolResultText(fmt.Sprintf("Uploaded %s to %s (%s, %d bytes)\nID: %s\nDownload: %s",
-		attachment.Filename, displayID, attachment.ContentType, attachment.SizeBytes,
-		attachment.ID, attachment.DownloadURL)), nil
-}
-
-func handleListEvents(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleListEvents(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -761,7 +576,7 @@ func handleListEvents(_ context.Context, request mcp.CallToolRequest) (*mcp.Call
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleCreateRelation(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleCreateRelation(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -777,7 +592,7 @@ func handleCreateRelation(_ context.Context, request mcp.CallToolRequest) (*mcp.
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -794,13 +609,13 @@ func handleCreateRelation(_ context.Context, request mcp.CallToolRequest) (*mcp.
 		relation.SourceDisplayID, relation.RelationType, relation.TargetDisplayID)), nil
 }
 
-func handleListRelations(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleListRelations(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -827,13 +642,13 @@ func handleListRelations(_ context.Context, request mcp.CallToolRequest) (*mcp.C
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleListAttachments(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleListAttachments(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -863,13 +678,13 @@ func handleListAttachments(_ context.Context, request mcp.CallToolRequest) (*mcp
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleLogTime(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleLogTime(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -902,13 +717,13 @@ func handleLogTime(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToo
 		formatDuration(entry.DurationSeconds), displayID, entry.ID)), nil
 }
 
-func handleListTimeEntries(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleListTimeEntries(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -939,7 +754,7 @@ func handleListTimeEntries(_ context.Context, request mcp.CallToolRequest) (*mcp
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleUpdateTimeEntry(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleUpdateTimeEntry(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -949,7 +764,7 @@ func handleUpdateTimeEntry(_ context.Context, request mcp.CallToolRequest) (*mcp
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -982,7 +797,7 @@ func handleUpdateTimeEntry(_ context.Context, request mcp.CallToolRequest) (*mcp
 		entry.ID, displayID, formatDuration(entry.DurationSeconds))), nil
 }
 
-func handleDeleteTimeEntry(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleDeleteTimeEntry(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -992,7 +807,7 @@ func handleDeleteTimeEntry(_ context.Context, request mcp.CallToolRequest) (*mcp
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1040,15 +855,6 @@ func deleteRelationTool() mcp.Tool {
 		mcp.WithString("relation_id", mcp.Description("Relation UUID to delete (from list_relations). Omit when passing target_display_id and relation_type instead.")),
 		mcp.WithString("target_display_id", mcp.Description("Target work item display ID, e.g. TF-143. Use with relation_type instead of relation_id.")),
 		mcp.WithString("relation_type", mcp.Description("Relation type: blocks, blocked_by, relates_to, duplicates, caused_by, parent_of, child_of. Use with target_display_id instead of relation_id.")),
-	)
-}
-
-func downloadAttachmentTool() mcp.Tool {
-	return mcp.NewTool("download_attachment",
-		mcp.WithDescription("Download a file attachment from a work item to a local path"),
-		mcp.WithString("display_id", mcp.Required(), mcp.Description("Work item display ID, e.g. TF-141")),
-		mcp.WithString("attachment_id", mcp.Required(), mcp.Description("Attachment UUID to download (from list_attachments)")),
-		mcp.WithString("file_path", mcp.Required(), mcp.Description("Absolute path to save the downloaded file to")),
 	)
 }
 
@@ -1219,13 +1025,13 @@ func deleteQueueTool() mcp.Tool {
 
 // --- New tool handlers ---
 
-func handleDeleteWorkItem(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleDeleteWorkItem(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1240,7 +1046,7 @@ func handleDeleteWorkItem(_ context.Context, request mcp.CallToolRequest) (*mcp.
 	return mcp.NewToolResultText(fmt.Sprintf("Deleted work item %s", displayID)), nil
 }
 
-func handleUpdateComment(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleUpdateComment(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -1254,7 +1060,7 @@ func handleUpdateComment(_ context.Context, request mcp.CallToolRequest) (*mcp.C
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1270,7 +1076,7 @@ func handleUpdateComment(_ context.Context, request mcp.CallToolRequest) (*mcp.C
 	return mcp.NewToolResultText(fmt.Sprintf("Updated comment %s on %s", comment.ID, displayID)), nil
 }
 
-func handleDeleteComment(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleDeleteComment(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -1280,7 +1086,7 @@ func handleDeleteComment(_ context.Context, request mcp.CallToolRequest) (*mcp.C
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1295,7 +1101,7 @@ func handleDeleteComment(_ context.Context, request mcp.CallToolRequest) (*mcp.C
 	return mcp.NewToolResultText(fmt.Sprintf("Deleted comment %s from %s", commentID, displayID)), nil
 }
 
-func handleDeleteRelation(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleDeleteRelation(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -1308,7 +1114,7 @@ func handleDeleteRelation(_ context.Context, request mcp.CallToolRequest) (*mcp.
 		return mcp.NewToolResultError("pass either relation_id, or both target_display_id and relation_type"), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1363,37 +1169,7 @@ func findRelationID(relations []Relation, displayID, targetDisplayID, relationTy
 	return "", fmt.Errorf("%s", sb.String())
 }
 
-func handleDownloadAttachment(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	displayID, err := request.RequireString("display_id")
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	attachmentID, err := request.RequireString("attachment_id")
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	filePath, err := request.RequireString("file_path")
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	if prompt != "" {
-		return mcp.NewToolResultText(prompt), nil
-	}
-
-	n, err := client.DownloadAttachment(projectKey, itemNumber, attachmentID, filePath)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to download attachment: %v", err)), nil
-	}
-
-	return mcp.NewToolResultText(fmt.Sprintf("Downloaded attachment %s from %s to %s (%d bytes)", attachmentID, displayID, filePath, n)), nil
-}
-
-func handleDeleteAttachment(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleDeleteAttachment(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
@@ -1403,7 +1179,7 @@ func handleDeleteAttachment(_ context.Context, request mcp.CallToolRequest) (*mc
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1418,8 +1194,8 @@ func handleDeleteAttachment(_ context.Context, request mcp.CallToolRequest) (*mc
 	return mcp.NewToolResultText(fmt.Sprintf("Deleted attachment %s from %s", attachmentID, displayID)), nil
 }
 
-func handleCreateProject(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleCreateProject(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1446,8 +1222,8 @@ func handleCreateProject(_ context.Context, request mcp.CallToolRequest) (*mcp.C
 	return mcp.NewToolResultText(fmt.Sprintf("Created project %s (%s)", p.Key, p.Name)), nil
 }
 
-func handleUpdateProject(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleUpdateProject(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1481,8 +1257,8 @@ func handleUpdateProject(_ context.Context, request mcp.CallToolRequest) (*mcp.C
 	return mcp.NewToolResultText(fmt.Sprintf("Updated project %s (%s)", p.Key, p.Name)), nil
 }
 
-func handleDeleteProject(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleDeleteProject(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1499,8 +1275,8 @@ func handleDeleteProject(_ context.Context, request mcp.CallToolRequest) (*mcp.C
 	return mcp.NewToolResultText(fmt.Sprintf("Deleted project %s", project)), nil
 }
 
-func handleListMembers(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleListMembers(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1527,8 +1303,8 @@ func handleListMembers(_ context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleAddMember(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleAddMember(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1554,8 +1330,8 @@ func handleAddMember(_ context.Context, request mcp.CallToolRequest) (*mcp.CallT
 	return mcp.NewToolResultText(fmt.Sprintf("Added %s (%s) to %s as %s", member.DisplayName, member.Email, project, member.Role)), nil
 }
 
-func handleUpdateMemberRole(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleUpdateMemberRole(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1581,8 +1357,8 @@ func handleUpdateMemberRole(_ context.Context, request mcp.CallToolRequest) (*mc
 	return mcp.NewToolResultText(fmt.Sprintf("Updated %s role to %s in %s", member.DisplayName, member.Role, project)), nil
 }
 
-func handleRemoveMember(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleRemoveMember(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1603,8 +1379,8 @@ func handleRemoveMember(_ context.Context, request mcp.CallToolRequest) (*mcp.Ca
 	return mcp.NewToolResultText(fmt.Sprintf("Removed user %s from project %s", userID, project)), nil
 }
 
-func handleSearchUsers(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleSearchUsers(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1631,8 +1407,8 @@ func handleSearchUsers(_ context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleListMilestones(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleListMilestones(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1664,8 +1440,8 @@ func handleListMilestones(_ context.Context, request mcp.CallToolRequest) (*mcp.
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleCreateMilestone(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleCreateMilestone(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1695,8 +1471,8 @@ func handleCreateMilestone(_ context.Context, request mcp.CallToolRequest) (*mcp
 	return mcp.NewToolResultText(fmt.Sprintf("Created milestone %q in %s (id: %s)", m.Name, project, m.ID)), nil
 }
 
-func handleGetMilestone(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleGetMilestone(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1718,8 +1494,8 @@ func handleGetMilestone(_ context.Context, request mcp.CallToolRequest) (*mcp.Ca
 	return mcp.NewToolResultText(formatMilestone(m)), nil
 }
 
-func handleUpdateMilestone(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleUpdateMilestone(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1767,8 +1543,8 @@ func handleUpdateMilestone(_ context.Context, request mcp.CallToolRequest) (*mcp
 	return mcp.NewToolResultText(fmt.Sprintf("Updated milestone %q (id: %s)", m.Name, m.ID)), nil
 }
 
-func handleDeleteMilestone(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleDeleteMilestone(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1789,8 +1565,8 @@ func handleDeleteMilestone(_ context.Context, request mcp.CallToolRequest) (*mcp
 	return mcp.NewToolResultText(fmt.Sprintf("Deleted milestone %s from project %s", milestoneID, project)), nil
 }
 
-func handleListQueues(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleListQueues(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1821,8 +1597,8 @@ func handleListQueues(_ context.Context, request mcp.CallToolRequest) (*mcp.Call
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleCreateQueue(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleCreateQueue(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1858,8 +1634,8 @@ func handleCreateQueue(_ context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	return mcp.NewToolResultText(fmt.Sprintf("Created queue %q in %s (id: %s)", q.Name, project, q.ID)), nil
 }
 
-func handleGetQueue(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleGetQueue(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1881,8 +1657,8 @@ func handleGetQueue(_ context.Context, request mcp.CallToolRequest) (*mcp.CallTo
 	return mcp.NewToolResultText(formatQueue(q)), nil
 }
 
-func handleUpdateQueue(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleUpdateQueue(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1926,8 +1702,8 @@ func handleUpdateQueue(_ context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	return mcp.NewToolResultText(fmt.Sprintf("Updated queue %q (id: %s)", q.Name, q.ID)), nil
 }
 
-func handleDeleteQueue(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleDeleteQueue(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -1995,8 +1771,8 @@ func clearCompletedInboxTool() mcp.Tool {
 
 // --- Inbox handlers ---
 
-func handleListInbox(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleListInbox(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -2037,14 +1813,14 @@ func handleListInbox(_ context.Context, request mcp.CallToolRequest) (*mcp.CallT
 	return mcp.NewToolResultText(sb.String()), nil
 }
 
-func handleAddToInbox(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleAddToInbox(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	displayID, err := request.RequireString("display_id")
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
 
 	// Look up the work item to get its UUID
-	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(displayID)
+	client, projectKey, itemNumber, prompt, err := getClientForDisplayID(ctx, displayID)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -2064,8 +1840,8 @@ func handleAddToInbox(_ context.Context, request mcp.CallToolRequest) (*mcp.Call
 	return mcp.NewToolResultText(fmt.Sprintf("Added %s (%s) to inbox.", displayID, item.Title)), nil
 }
 
-func handleRemoveFromInbox(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleRemoveFromInbox(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -2082,8 +1858,8 @@ func handleRemoveFromInbox(_ context.Context, request mcp.CallToolRequest) (*mcp
 	return mcp.NewToolResultText("Removed item from inbox."), nil
 }
 
-func handleReorderInbox(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleReorderInbox(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -2102,8 +1878,8 @@ func handleReorderInbox(_ context.Context, request mcp.CallToolRequest) (*mcp.Ca
 	return mcp.NewToolResultText(fmt.Sprintf("Moved inbox item to position %d.", position)), nil
 }
 
-func handleInboxCount(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleInboxCount(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -2116,8 +1892,8 @@ func handleInboxCount(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolRe
 	return mcp.NewToolResultText(fmt.Sprintf("Inbox has %d non-completed items.", count)), nil
 }
 
-func handleClearCompletedInbox(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
+func handleClearCompletedInbox(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	client, err := getClient(ctx)
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
@@ -2243,93 +2019,4 @@ func formatWorkItemWithClient(item *WorkItem, client *Client) string {
 		fmt.Fprintf(&sb, "\n### Description\n\n%s\n", *item.Description)
 	}
 	return sb.String()
-}
-
-// --- Namespace tools ---
-
-func setNamespaceTool() mcp.Tool {
-	return mcp.NewTool("set_namespace",
-		mcp.WithDescription("Set the active namespace for subsequent API calls. Use 'default' to switch back to the default namespace. All project and work item operations will be scoped to the active namespace."),
-		mcp.WithString("namespace", mcp.Required(), mcp.Description("Namespace slug, e.g. 'myteam' or 'default'")),
-	)
-}
-
-func listNamespacesTool() mcp.Tool {
-	return mcp.NewTool("list_namespaces",
-		mcp.WithDescription("List all namespaces the current user belongs to. Shows namespace slug, display name, and whether it's the default namespace."),
-	)
-}
-
-func handleSetNamespace(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	namespace, err := request.RequireString("namespace")
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	if namespace != "default" {
-		// Temporarily clear active namespace to list all namespaces
-		savedNs := activeNamespace
-		activeNamespace = ""
-		client, err := getClient()
-		activeNamespace = savedNs
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-		namespaces, listErr := client.ListNamespaces()
-		if listErr != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Failed to list namespaces: %v", listErr)), nil
-		}
-		found := false
-		for _, ns := range namespaces {
-			if ns.Slug == namespace {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return mcp.NewToolResultError(fmt.Sprintf("Namespace %q not found. Use list_namespaces to see available namespaces.", namespace)), nil
-		}
-	}
-
-	activeNamespace = namespace
-
-	if namespace == "default" {
-		return mcp.NewToolResultText("Switched to default namespace."), nil
-	}
-	return mcp.NewToolResultText(fmt.Sprintf("Active namespace set to: %s", namespace)), nil
-}
-
-func handleListNamespaces(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	client, err := getClient()
-	if err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	namespaces, err := client.ListNamespaces()
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to list namespaces: %v", err)), nil
-	}
-
-	if len(namespaces) == 0 {
-		return mcp.NewToolResultText("No namespaces found."), nil
-	}
-
-	var sb strings.Builder
-	currentNs := activeNamespace
-	if currentNs == "" {
-		currentNs = "default"
-	}
-	fmt.Fprintf(&sb, "# Namespaces (active: %s)\n\n", currentNs)
-	for _, ns := range namespaces {
-		defaultFlag := ""
-		if ns.IsDefault {
-			defaultFlag = " (default)"
-		}
-		activeFlag := ""
-		if ns.Slug == currentNs || (currentNs == "default" && ns.IsDefault) {
-			activeFlag = " *active*"
-		}
-		fmt.Fprintf(&sb, "- **%s** — %s%s%s\n", ns.Slug, ns.DisplayName, defaultFlag, activeFlag)
-	}
-	return mcp.NewToolResultText(sb.String()), nil
 }

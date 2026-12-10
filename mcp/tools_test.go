@@ -79,15 +79,22 @@ func writeData(t *testing.T, w http.ResponseWriter, payload any) {
 	}
 }
 
-// useServer points the tools at srv and pins the namespace so getClientForDisplayID
-// resolves without a search round trip.
-func useServer(t *testing.T, srv *relationServer) {
+// useServer points the tools at srv and pins the session's namespace so
+// getClientForDisplayID resolves without a search round trip. It returns the
+// context a stdio tool call carries.
+func useServer(t *testing.T, srv *relationServer) context.Context {
 	t.Helper()
 	t.Setenv("TASKWONDO_URL", srv.URL)
 	t.Setenv("TASKWONDO_API_KEY", "twk_test")
-	previous := activeNamespace
-	activeNamespace = "default"
-	t.Cleanup(func() { activeNamespace = previous })
+	t.Setenv("TASKWONDO_CONFIG_DIR", t.TempDir())
+	return stdioToolContext(&toolSession{namespace: "default"})
+}
+
+// stdioToolContext is the context the stdio middleware gives a tool call.
+func stdioToolContext(session *toolSession) context.Context {
+	ctx := withMode(context.Background(), modeStdio)
+	ctx = withSession(ctx, session)
+	return withCredentials(ctx, newStdioCredentials())
 }
 
 func toolRequest(args map[string]any) mcp.CallToolRequest {
@@ -111,9 +118,9 @@ func resultText(t *testing.T, result *mcp.CallToolResult) string {
 
 func TestListRelationsShowsRelationIDs(t *testing.T) {
 	srv := newRelationServer(t, "TF", 141, relationsFixture)
-	useServer(t, srv)
+	ctx := useServer(t, srv)
 
-	result, err := handleListRelations(context.Background(), toolRequest(map[string]any{"display_id": "TF-141"}))
+	result, err := handleListRelations(ctx, toolRequest(map[string]any{"display_id": "TF-141"}))
 	if err != nil {
 		t.Fatalf("handleListRelations: %v", err)
 	}
@@ -127,9 +134,9 @@ func TestListRelationsShowsRelationIDs(t *testing.T) {
 
 func TestDeleteRelationByID(t *testing.T) {
 	srv := newRelationServer(t, "TF", 141, relationsFixture)
-	useServer(t, srv)
+	ctx := useServer(t, srv)
 
-	result, err := handleDeleteRelation(context.Background(), toolRequest(map[string]any{
+	result, err := handleDeleteRelation(ctx, toolRequest(map[string]any{
 		"display_id":  "TF-141",
 		"relation_id": relationsFixture[0].ID,
 	}))
@@ -149,9 +156,9 @@ func TestDeleteRelationByID(t *testing.T) {
 
 func TestDeleteRelationByTriple(t *testing.T) {
 	srv := newRelationServer(t, "TF", 423, relationsFixture)
-	useServer(t, srv)
+	ctx := useServer(t, srv)
 
-	result, err := handleDeleteRelation(context.Background(), toolRequest(map[string]any{
+	result, err := handleDeleteRelation(ctx, toolRequest(map[string]any{
 		"display_id":        "TF-423",
 		"relation_type":     "parent_of",
 		"target_display_id": "TF-141",
@@ -169,10 +176,10 @@ func TestDeleteRelationByTriple(t *testing.T) {
 
 func TestDeleteRelationTripleIgnoresReverseDirection(t *testing.T) {
 	srv := newRelationServer(t, "TF", 141, relationsFixture)
-	useServer(t, srv)
+	ctx := useServer(t, srv)
 
 	// TF-141 is the target of both parent_of links, never the source.
-	result, err := handleDeleteRelation(context.Background(), toolRequest(map[string]any{
+	result, err := handleDeleteRelation(ctx, toolRequest(map[string]any{
 		"display_id":        "TF-141",
 		"relation_type":     "parent_of",
 		"target_display_id": "TF-423",
@@ -194,9 +201,9 @@ func TestDeleteRelationTripleIgnoresReverseDirection(t *testing.T) {
 
 func TestDeleteRelationTripleUnrelatedTarget(t *testing.T) {
 	srv := newRelationServer(t, "TF", 423, relationsFixture)
-	useServer(t, srv)
+	ctx := useServer(t, srv)
 
-	result, err := handleDeleteRelation(context.Background(), toolRequest(map[string]any{
+	result, err := handleDeleteRelation(ctx, toolRequest(map[string]any{
 		"display_id":        "TF-423",
 		"relation_type":     "parent_of",
 		"target_display_id": "TF-999",
@@ -217,9 +224,9 @@ func TestDeleteRelationTripleUnrelatedTarget(t *testing.T) {
 
 func TestDeleteRelationNeedsAnIdentifier(t *testing.T) {
 	srv := newRelationServer(t, "TF", 141, relationsFixture)
-	useServer(t, srv)
+	ctx := useServer(t, srv)
 
-	result, err := handleDeleteRelation(context.Background(), toolRequest(map[string]any{
+	result, err := handleDeleteRelation(ctx, toolRequest(map[string]any{
 		"display_id":    "TF-141",
 		"relation_type": "parent_of",
 	}))

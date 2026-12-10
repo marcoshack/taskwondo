@@ -71,4 +71,4 @@ If the extension installer is not available, you can configure the MCP server ma
 Two options:
 
 - **API Key**: Provide your API key during installation (or in the config). Find it in the Taskwondo web UI under **User menu → API Keys**.
-- **Browser Login**: Leave the API key blank. In Claude Desktop, ask Claude to use the `login` tool. A browser window will open for you to authorize, and the API key is saved automatically.
+- **Browser Login**: Leave the API key blank. In Claude Desktop, ask Claude to use the `login` tool. A browser window will open for you to approve; the server signs this device in with a revocable session (listed under Preferences > Authentication > Connected apps) instead of a permanent key. On servers without browser sign-in, an API key is created and saved as before.
