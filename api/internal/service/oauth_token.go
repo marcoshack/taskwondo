@@ -37,6 +37,8 @@ type TokenRequest struct {
 	ActorToken          string
 	ActorTokenType      string
 	UserAgent           string
+	// ScopeSet is true when the form carried a scope parameter, even empty.
+	ScopeSet bool
 	// Duplicated lists form parameters that appeared more than once.
 	Duplicated []string
 }
@@ -233,13 +235,13 @@ func (s *OAuthServerService) redeemCode(ctx context.Context, client *model.OAuth
 	if len(req.Code) != 64 || !isLowerHex(req.Code) {
 		return nil, errInvalidGrant("invalid authorization code")
 	}
+	// A resource that does not parse is a mismatch, checked (and the code
+	// burned) in the transaction like any other.
 	var resource string
+	resourceBad := false
 	if req.Resource != "" {
 		canon, err := oauthurl.Canonicalize(req.Resource)
-		if err != nil {
-			return nil, errInvalidTarget("resource is not one this client may request")
-		}
-		resource = canon
+		resource, resourceBad = canon, err != nil
 	}
 	codeHash := HashOAuthSecret(req.Code)
 	now := s.now()
@@ -275,13 +277,16 @@ func (s *OAuthServerService) redeemCode(ctx context.Context, client *model.OAuth
 		if err != nil {
 			return storageErr("reading oauth grant", err)
 		}
-		burn := func(desc string) error {
+		// Every failed check burns the code: it is never redeemable after a
+		// wrong guess at any of its bindings.
+		burnWith := func(e *OAuthError) error {
 			if err := tx.BurnCode(ctx, codeHash, now); err != nil {
 				return storageErr("burning oauth code", err)
 			}
-			refusal = errInvalidGrant(desc)
+			refusal = e
 			return nil
 		}
+		burn := func(desc string) error { return burnWith(errInvalidGrant(desc)) }
 		if st.Grant.ClientID != client.ID {
 			return burn("invalid authorization code")
 		}
@@ -294,9 +299,8 @@ func (s *OAuthServerService) redeemCode(ctx context.Context, client *model.OAuth
 		if st.Grant.RevokedAt != nil || !st.UserActive {
 			return burn("grant is no longer valid")
 		}
-		if resource != "" && resource != code.Resource {
-			refusal = errInvalidTarget("resource does not match the authorization")
-			return nil
+		if resourceBad || (resource != "" && resource != code.Resource) {
+			return burnWith(errInvalidTarget("resource does not match the authorization"))
 		}
 		sess := &model.OAuthSession{
 			ID:         uuid.New(),
@@ -485,7 +489,7 @@ func (s *OAuthServerService) exchange(ctx context.Context, req *TokenRequest) (*
 	}
 
 	scope := st.Token.Scope
-	if req.Scope != "" {
+	if req.ScopeSet || req.Scope != "" {
 		have := splitScope(st.Token.Scope)
 		var out []string
 		for _, sc := range splitScope(req.Scope) {
@@ -495,6 +499,10 @@ func (s *OAuthServerService) exchange(ctx context.Context, req *TokenRequest) (*
 			if !containsString(out, sc) {
 				out = append(out, sc)
 			}
+		}
+		if len(out) == 0 {
+			// A scope that is present but empty asks for nothing.
+			return nil, errInvalidScope("scope is empty")
 		}
 		scope = strings.Join(out, " ")
 	}

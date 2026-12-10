@@ -913,6 +913,23 @@ func TestOAuthCodeRefusals(t *testing.T) {
 		if c, _ := oauthError(t, w); c != "invalid_target" {
 			t.Fatalf("resource mismatch: %s", c)
 		}
+		// Burned like every other failed check.
+		if c, _ := oauthError(t, e.redeem(model.OAuthClientMCP, code, verifier, testLoopback)); c != "invalid_grant" {
+			t.Fatalf("code retried after a resource mismatch: %s", c)
+		}
+	})
+	t.Run("unparseable resource burns", func(t *testing.T) {
+		code, verifier := e.authorizeFor(model.OAuthClientMCP, testLoopback)
+		w := e.postForm("/api/v1/oauth/token", url.Values{
+			"grant_type": {"authorization_code"}, "client_id": {model.OAuthClientMCP}, "code": {code},
+			"redirect_uri": {testLoopback}, "code_verifier": {verifier}, "resource": {"not a url"},
+		})
+		if c, _ := oauthError(t, w); c != "invalid_target" {
+			t.Fatalf("unparseable resource: %s", c)
+		}
+		if c, _ := oauthError(t, e.redeem(model.OAuthClientMCP, code, verifier, testLoopback)); c != "invalid_grant" {
+			t.Fatalf("code retried after an unparseable resource: %s", c)
+		}
 	})
 	t.Run("unknown code", func(t *testing.T) {
 		_, verifier := newPKCE()

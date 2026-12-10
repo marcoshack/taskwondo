@@ -276,6 +276,7 @@ func (h *OAuthServerHandler) Token(w http.ResponseWriter, r *http.Request) {
 		SubjectTokenType:    f.Get("subject_token_type"),
 		Audience:            f.Get("audience"),
 		Scope:               f.Get("scope"),
+		ScopeSet:            f.Has("scope"),
 		RequestedTokenType:  f.Get("requested_token_type"),
 		ActorToken:          f.Get("actor_token"),
 		ActorTokenType:      f.Get("actor_token_type"),

@@ -281,6 +281,63 @@ func TestOAuthConnectorTokenRefusedByAPI(t *testing.T) {
 	}
 }
 
+// One client's code, refresh token or revocation cannot be used by another.
+func TestOAuthCrossClient(t *testing.T) {
+	e := newOAuthEnv(t, withRemoteMCP())
+	a := e.registerConnector("Connector A")
+	b := e.registerConnector("Connector B")
+	refresh := func(clientID, rt string) *httptest.ResponseRecorder {
+		return e.postForm("/api/v1/oauth/token", url.Values{"grant_type": {"refresh_token"}, "client_id": {clientID}, "refresh_token": {rt}})
+	}
+	revoke := func(tok, clientID string) *httptest.ResponseRecorder {
+		return e.postForm("/api/v1/oauth/revoke", url.Values{"token": {tok}, "client_id": {clientID}})
+	}
+
+	// A's code with B's client_id: invalid_grant, and the code is burned.
+	code, verifier := e.authorizeFor(a, testConnectorCB)
+	if w := e.redeem(b, code, verifier, testConnectorCB); w.Code != 400 {
+		t.Fatalf("A's code as B: %d %s", w.Code, w.Body.String())
+	} else if c, _ := oauthError(t, w); c != "invalid_grant" {
+		t.Fatalf("A's code as B: %s", c)
+	}
+	if c, _ := oauthError(t, e.redeem(a, code, verifier, testConnectorCB)); c != "invalid_grant" {
+		t.Fatalf("A's code after B tried it: %s", c)
+	}
+
+	// A's refresh token with B's client_id: invalid_grant, A's session lives.
+	code, verifier = e.authorizeFor(a, testConnectorCB)
+	tokA := e.tokensFrom(e.redeem(a, code, verifier, testConnectorCB))
+	if c, _ := oauthError(t, refresh(b, tokA.Refresh)); c != "invalid_grant" {
+		t.Fatalf("A's refresh as B: %s", c)
+	}
+	e.tokensFrom(e.exchange(tokA.Access)) // A's access token still works
+	tokA = e.tokensFrom(refresh(a, tokA.Refresh))
+
+	// Revocation naming another client is a silent no-op.
+	if w := revoke(tokA.Refresh, b); w.Code != 200 {
+		t.Fatalf("revoke A's refresh as B: %d", w.Code)
+	}
+	if w := revoke(tokA.Access, b); w.Code != 200 {
+		t.Fatalf("revoke A's access as B: %d", w.Code)
+	}
+	e.tokensFrom(e.exchange(tokA.Access))
+	tokA = e.tokensFrom(refresh(a, tokA.Refresh))
+	first := e.signIn()
+	if w := revoke(first.Access, a); w.Code != 200 {
+		t.Fatalf("revoke a first-party token as A: %d", w.Code)
+	}
+	if w := e.me(first.Access); w.Code != 200 {
+		t.Fatalf("first-party token after a foreign revoke: %d", w.Code)
+	}
+	// The owner's revocation works.
+	if w := revoke(tokA.Refresh, a); w.Code != 200 {
+		t.Fatalf("revoke as A: %d", w.Code)
+	}
+	if c, _ := oauthError(t, refresh(a, tokA.Refresh)); c != "invalid_grant" {
+		t.Fatalf("refresh after the owner revoked: %s", c)
+	}
+}
+
 // --- client_secret_basic ---
 
 func TestOAuthClientSecretBasic(t *testing.T) {
@@ -462,6 +519,12 @@ func TestOAuthExchangeRefusals(t *testing.T) {
 	}
 	if c, _ := oauthError(t, e.exchange(conn.Access, "scope", "taskwondo admin")); c != "invalid_scope" {
 		t.Fatalf("wider scope: %s", c)
+	}
+	// A scope that is present but empty after trimming asks for nothing.
+	for _, empty := range []string{"", " ", "\t \t"} {
+		if c, _ := oauthError(t, e.exchange(conn.Access, "scope", empty)); c != "invalid_scope" {
+			t.Fatalf("empty scope %q: %s", empty, c)
+		}
 	}
 	for name, extra := range map[string][]string{
 		"actor token":          {"actor_token", conn.Access},
