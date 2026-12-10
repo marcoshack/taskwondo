@@ -125,11 +125,11 @@ func handleLogin(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResul
 }
 
 // loginOAuth signs in with the authorization code flow and stores the tokens.
+//
+// Signing in again ends the previous session on this server instead of
+// leaving it dangling, but only once the new pair is stored: a denied,
+// abandoned or timed-out sign-in leaves the existing session as it was.
 func loginOAuth(ctx context.Context, httpc *http.Client, st *localState, srv *oauthServer) (string, error) {
-	// Signing in again ends the previous session instead of leaving it dangling.
-	if st.tokens.hasTokens() {
-		revokeRefreshToken(ctx, httpc, st.tokens)
-	}
 	tf, err := oauthLogin(ctx, httpc, st.base, srv, browserFrom(ctx))
 	if err != nil {
 		return "", err
@@ -144,7 +144,9 @@ func loginOAuth(ctx context.Context, httpc *http.Client, st *localState, srv *oa
 		return "", err
 	}
 	defer unlock()
-	if prev, _ := st.store.load(); prev != nil && prev.extra != nil {
+	// Read under the lock: another process may have rotated the pair since.
+	prev, _ := st.store.load()
+	if prev != nil && prev.extra != nil {
 		tf.extra = prev.extra
 	}
 	if err := st.store.save(tf); err != nil {
@@ -154,6 +156,11 @@ func loginOAuth(ctx context.Context, httpc *http.Client, st *localState, srv *oa
 		setRawString(raw, "url", st.base)
 	}); err != nil {
 		return "", fmt.Errorf("update credentials: %w", err)
+	}
+	// Only a session for this same server is ended; another server's token
+	// is never sent anywhere.
+	if prev.hasTokens() && sameURL(prev.URL, st.base) && prev.RefreshToken != tf.RefreshToken {
+		revokeRefreshToken(ctx, httpc, prev)
 	}
 
 	text := fmt.Sprintf("Successfully logged in as %s (%s) with your browser.\n"+

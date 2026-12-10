@@ -23,9 +23,12 @@ import (
 // docs/specs/oauth.md: discovery with a legacy fallback, authorization code +
 // PKCE over a loopback redirect, rotating refresh under a cross-process lock.
 
+// loginTimeout is how long a sign-in waits for the browser; a variable so a
+// test can shorten it.
+var loginTimeout = 5 * time.Minute
+
 const (
 	oauthScope         = "taskwondo"
-	loginTimeout       = 5 * time.Minute
 	refreshEarly       = 60 * time.Second
 	revokeTimeout      = 5 * time.Second
 	discoveryBodyLimit = 256 << 10
@@ -37,6 +40,10 @@ var (
 	errSessionEnded = errors.New("Your Taskwondo session ended; run the login tool to sign in again.")
 	// errNotSignedIn is precedence step 5.
 	errNotSignedIn = errors.New("Not signed in. Run the login tool, or set TASKWONDO_API_KEY.")
+	// errDiscoveryUnavailable: discovery got no answer, a 5xx or a 429. That
+	// says nothing about whether the server supports OAuth, so the sign-in
+	// stops instead of falling back to minting a permanent key.
+	errDiscoveryUnavailable = errors.New("Taskwondo is not reachable right now; try again")
 )
 
 // oauthServer is what discovery learned about a server that supports
@@ -52,15 +59,18 @@ type oauthServer struct {
 
 // discoverOAuth decides between OAuth and the legacy flow. A nil server with a
 // nil error means legacy: the server predates OAuth, has it off, sits behind a
-// proxy that does not forward the well-known paths, or advertises another
-// issuer (then notice explains it).
+// proxy that does not forward the well-known paths (a 404, or the web app's
+// HTML), or advertises another issuer or endpoints off the issuer's origin
+// (then notice explains it). No answer, a 5xx or a 429 is
+// errDiscoveryUnavailable: a server having a bad moment is not a reason to
+// mint a permanent key.
 func discoverOAuth(ctx context.Context, httpc *http.Client, base string) (srv *oauthServer, notice string, err error) {
 	var prm struct {
 		Resource string `json:"resource"`
 	}
 	status, err := getJSON(ctx, httpc, base+"/.well-known/oauth-protected-resource/api", &prm)
-	if err != nil {
-		return nil, "", fmt.Errorf("could not reach %s: %w", base, err)
+	if err != nil || retryableStatus(status) {
+		return nil, "", errDiscoveryUnavailable
 	}
 	if status != http.StatusOK || prm.Resource == "" {
 		return nil, "", nil
@@ -81,8 +91,8 @@ func discoverOAuth(ctx context.Context, httpc *http.Client, base string) (srv *o
 		ResponseTypesSupported []string `json:"response_types_supported"`
 	}
 	status, err = getJSON(ctx, httpc, base+"/.well-known/oauth-authorization-server", &meta)
-	if err != nil {
-		return nil, "", fmt.Errorf("could not reach %s: %w", base, err)
+	if err != nil || retryableStatus(status) {
+		return nil, "", errDiscoveryUnavailable
 	}
 	if status != http.StatusOK || meta.Issuer == "" {
 		return nil, "", nil
@@ -100,6 +110,14 @@ func discoverOAuth(ctx context.Context, httpc *http.Client, base string) (srv *o
 	if !isHTTPURL(meta.AuthorizationEndpoint) || !isHTTPURL(meta.TokenEndpoint) {
 		return nil, "", nil
 	}
+	// Every endpoint must live on the issuer's origin: the token endpoint
+	// receives codes and refresh tokens, and the consent page must be the
+	// server the user meant to sign in to.
+	if !sameOrigin(meta.AuthorizationEndpoint, meta.Issuer) || !sameOrigin(meta.TokenEndpoint, meta.Issuer) ||
+		(meta.RevocationEndpoint != "" && !sameOrigin(meta.RevocationEndpoint, meta.Issuer)) {
+		return nil, fmt.Sprintf("This server advertises sign-in endpoints outside %s; signing in with a permanent key instead. "+
+			"Ask the administrator to check BASE_URL and the proxy configuration.", meta.Issuer), nil
+	}
 	srv = &oauthServer{
 		issuer:            meta.Issuer,
 		resource:          resource,
@@ -107,10 +125,38 @@ func discoverOAuth(ctx context.Context, httpc *http.Client, base string) (srv *o
 		tokenEndpoint:     meta.TokenEndpoint,
 		issParamSupported: meta.IssParameterSupported,
 	}
-	if isHTTPURL(meta.RevocationEndpoint) {
+	if meta.RevocationEndpoint != "" {
 		srv.revocationEndpoint = meta.RevocationEndpoint
 	}
 	return srv, "", nil
+}
+
+// retryableStatus is an answer that says the server is busy or broken, not
+// what it supports.
+func retryableStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status >= 500
+}
+
+// issuerEndpoint is a stored endpoint when it is on the issuer's origin, and
+// otherwise the issuer's own path for it, so a tampered or stale token file
+// cannot send a refresh token to another host.
+func issuerEndpoint(stored, issuer, path string) string {
+	if stored != "" && sameOrigin(stored, issuer) {
+		return stored
+	}
+	return issuer + path
+}
+
+// withoutRedirects is httpc refusing to follow redirects: a token or revoke
+// POST carries a code or a refresh token, and a 3xx must not forward it.
+// The 3xx comes back as the answer, which the callers treat as an error.
+func withoutRedirects(httpc *http.Client) *http.Client {
+	c := http.Client{}
+	if httpc != nil {
+		c = *httpc
+	}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &c
 }
 
 func contains(list []string, v string) bool {
@@ -282,7 +328,7 @@ func postTokenForm(ctx context.Context, httpc *http.Client, endpoint string, for
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent())
-	resp, err := httpc.Do(req)
+	resp, err := withoutRedirects(httpc).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("token request failed: %w", err)
 	}
@@ -318,13 +364,10 @@ func revokeRefreshToken(ctx context.Context, httpc *http.Client, tf *tokenFile) 
 	if tf == nil || tf.RefreshToken == "" {
 		return
 	}
-	endpoint := tf.RevocationEndpoint
-	if endpoint == "" {
-		endpoint = tf.Issuer + "/api/v1/oauth/revoke"
-	}
-	if !isHTTPURL(endpoint) {
+	if !isHTTPURL(tf.Issuer) {
 		return
 	}
+	endpoint := issuerEndpoint(tf.RevocationEndpoint, tf.Issuer, "/api/v1/oauth/revoke")
 	ctx, cancel := context.WithTimeout(ctx, revokeTimeout)
 	defer cancel()
 	form := url.Values{
@@ -338,7 +381,7 @@ func revokeRefreshToken(ctx context.Context, httpc *http.Client, tf *tokenFile) 
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", userAgent())
-	if resp, err := httpc.Do(req); err == nil {
+	if resp, err := withoutRedirects(httpc).Do(req); err == nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 		resp.Body.Close()
 	}
@@ -487,10 +530,7 @@ func (s *oauthTokenSource) refreshLocked(ctx context.Context, rejected string) e
 		}
 	}
 
-	endpoint := disk.TokenEndpoint
-	if endpoint == "" {
-		endpoint = disk.Issuer + "/api/v1/oauth/token"
-	}
+	endpoint := issuerEndpoint(disk.TokenEndpoint, disk.Issuer, "/api/v1/oauth/token")
 	clientID := disk.ClientID
 	if clientID == "" {
 		clientID = firstPartyClientID
