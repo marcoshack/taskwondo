@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -157,10 +158,13 @@ type remoteServer struct {
 	cfg       *serveConfig
 	log       zerolog.Logger
 	exchanger *tokenExchanger
-	limiter   *ipRateLimiter
-	challenge challenger
-	mcp       http.Handler
-	metadata  []byte
+	// ipLimiter pays for requests that did not authenticate; subjectLimiter
+	// for authenticated ones, per connector token.
+	ipLimiter      *rateLimiter
+	subjectLimiter *rateLimiter
+	challenge      challenger
+	mcp            http.Handler
+	metadata       []byte
 }
 
 func newRemoteServer(cfg *serveConfig, log zerolog.Logger) *remoteServer {
@@ -177,13 +181,14 @@ func newRemoteServer(cfg *serveConfig, log zerolog.Logger) *remoteServer {
 		"resource_name":            "Taskwondo",
 	})
 	return &remoteServer{
-		cfg:       cfg,
-		log:       log,
-		exchanger: newTokenExchanger(cfg.apiURL, cfg.clientSecret, log),
-		limiter:   newIPRateLimiter(cfg.rateLimit, cfg.rateBurst),
-		challenge: challenger{metadataURL: cfg.metadataURL()},
-		mcp:       streamable,
-		metadata:  metadata,
+		cfg:            cfg,
+		log:            log,
+		exchanger:      newTokenExchanger(cfg.apiURL, cfg.clientSecret, log),
+		ipLimiter:      newRateLimiter(cfg.rateLimit, cfg.rateBurst),
+		subjectLimiter: newRateLimiter(cfg.rateLimit, cfg.rateBurst),
+		challenge:      challenger{metadataURL: cfg.metadataURL()},
+		mcp:            streamable,
+		metadata:       metadata,
 	}
 }
 
@@ -222,8 +227,16 @@ func (s *remoteServer) serveMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serveMCP is POST/GET/DELETE /mcp: CORS, then the per-IP limit, then the
-// bearer's shape, then the exchange that validates it, and only then MCP.
+// serveMCP is POST/GET/DELETE /mcp: CORS, then the per-IP check, then the
+// bearer's shape, then the exchange that validates it, then the per-subject
+// limit, and only then MCP.
+//
+// The per-IP bucket is checked before anything else, so an IP that spent it
+// is refused before any exchange, but it is only charged for a request that
+// does not authenticate. An authenticated request is charged to its
+// subject's bucket instead: many users behind one address (an office, a
+// connector platform's egress) do not throttle each other, while a flood of
+// bad bearers from one address still runs dry.
 func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 	setCORSHeaders(w)
 	if r.Method == http.MethodOptions {
@@ -231,27 +244,37 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := clientIP(r, s.cfg.trustedProxies, s.cfg.trustedProxyHops)
-	if ok, wait := s.limiter.allow(rateLimitKey(ip)); !ok {
+	ipKey := rateLimitKey(clientIP(r, s.cfg.trustedProxies, s.cfg.trustedProxyHops))
+	if ok, wait := s.ipLimiter.check(ipKey); !ok {
 		writeRateLimited(w, retryAfterSeconds(wait))
 		return
 	}
 
 	bearer, present := bearerFromRequest(r)
 	if !present {
+		s.ipLimiter.charge(ipKey)
 		s.challenge.unauthorized(w, false)
 		return
 	}
 	if !wellShapedAccessToken(bearer) {
+		s.ipLimiter.charge(ipKey)
 		s.challenge.unauthorized(w, true)
 		return
 	}
 	if _, err := s.exchanger.token(r.Context(), bearer); err != nil {
+		// An outage is charged too: every request that did not authenticate
+		// is, so a flood of well-shaped bearers during one is still bounded.
+		s.ipLimiter.charge(ipKey)
 		if errors.Is(err, errSubjectRefused) {
 			s.challenge.unauthorized(w, true)
 		} else {
 			writeUnavailable(w)
 		}
+		return
+	}
+	subjectKey := hashSubject(bearer)
+	if ok, wait := s.subjectLimiter.allow(hex.EncodeToString(subjectKey[:])); !ok {
+		writeRateLimited(w, retryAfterSeconds(wait))
 		return
 	}
 

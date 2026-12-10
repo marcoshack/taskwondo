@@ -1182,6 +1182,75 @@ func TestPerIPRateLimit(t *testing.T) {
 	}
 }
 
+// Many users behind one address are each charged to their own bucket, so a
+// well-behaved mix is never throttled by the per-IP limit.
+func TestOneIPManyUsersIsNotThrottled(t *testing.T) {
+	h := newRemoteHarness(t, func(c *serveConfig) { c.rateLimit = 60; c.rateBurst = 2 })
+	for round := 0; round < 2; round++ {
+		for i := 0; i < 10; i++ {
+			resp, body := h.post(t, "Bearer "+subjectToken(fmt.Sprintf("user-%d", i)), initializeBody())
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("round %d user %d = %d %s", round, i, resp.StatusCode, body)
+			}
+		}
+	}
+	// One user over its own budget is limited, without touching the others.
+	resp, body := h.post(t, "Bearer "+subjectToken("user-0"), initializeBody())
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" ||
+		!strings.Contains(string(body), "RATE_LIMIT_EXCEEDED") {
+		t.Fatalf("user over its budget = %d %s", resp.StatusCode, body)
+	}
+	assertCORS(t, resp)
+	if resp, _ := h.post(t, "Bearer "+subjectToken("user-new"), initializeBody()); resp.StatusCode != http.StatusOK {
+		t.Fatalf("another user after one ran dry = %d", resp.StatusCode)
+	}
+}
+
+// Requests that fail authentication are charged to the IP; once it is dry,
+// even a valid bearer from it is refused before any exchange.
+func TestBadBearerFloodSpendsTheIPBucket(t *testing.T) {
+	h := newRemoteHarness(t, func(c *serveConfig) { c.rateLimit = 60; c.rateBurst = 3 })
+	dead := subjectToken("dead")
+	h.api.mu.Lock()
+	h.api.refuse[dead] = true
+	h.api.mu.Unlock()
+
+	if resp, _ := h.post(t, "", initializeBody()); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no header = %d", resp.StatusCode)
+	}
+	if resp, _ := h.post(t, "Bearer twk_malformed", initializeBody()); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("malformed = %d", resp.StatusCode)
+	}
+	if resp, _ := h.post(t, "Bearer "+dead, initializeBody()); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("refused subject = %d", resp.StatusCode)
+	}
+	before := h.api.exchangeCount()
+	for _, auth := range []string{"Bearer twk_malformed", "Bearer " + subjectToken("fresh-random"), "Bearer " + subjectToken("good")} {
+		resp, _ := h.post(t, auth, initializeBody())
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("%s after the flood = %d, want 429", auth, resp.StatusCode)
+		}
+	}
+	if got := h.api.exchangeCount(); got != before {
+		t.Fatalf("a dry IP still cost %d exchanges", got-before)
+	}
+}
+
+// Authenticated requests do not spend the IP bucket.
+func TestAuthenticatedRequestsDoNotSpendTheIPBucket(t *testing.T) {
+	h := newRemoteHarness(t, func(c *serveConfig) { c.rateLimit = 60; c.rateBurst = 2 })
+	for i := 0; i < 6; i++ {
+		if resp, _ := h.post(t, "Bearer "+subjectToken(fmt.Sprintf("u%d", i)), initializeBody()); resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d = %d", i, resp.StatusCode)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if resp, _ := h.post(t, "Bearer twk_malformed", initializeBody()); resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("bad bearer %d = %d, want the IP bucket still full", i, resp.StatusCode)
+		}
+	}
+}
+
 func TestPerIPRateLimitBehindTrustedProxy(t *testing.T) {
 	h := newRemoteHarness(t, func(c *serveConfig) {
 		c.rateLimit = 60
@@ -1291,7 +1360,7 @@ func TestRateLimitKeyGroupsIPv6By64(t *testing.T) {
 }
 
 func TestRateLimiterRefillsAndSweeps(t *testing.T) {
-	l := newIPRateLimiter(60, 1)
+	l := newRateLimiter(60, 1)
 	now := time.Unix(0, 0)
 	l.now = func() time.Time { return now }
 	if ok, _ := l.allow("a"); !ok {
@@ -1307,6 +1376,20 @@ func TestRateLimiterRefillsAndSweeps(t *testing.T) {
 	}
 	if _, exists := l.buckets["a"]; exists {
 		t.Fatal("idle bucket not swept")
+	}
+
+	// check never takes a token; charge does, and never below zero.
+	c := newRateLimiter(60, 1)
+	c.now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		if ok, _ := c.check("k"); !ok {
+			t.Fatal("check spent a token")
+		}
+	}
+	c.charge("k")
+	c.charge("k")
+	if ok, wait := c.check("k"); ok || retryAfterSeconds(wait) != "1" {
+		t.Fatalf("after charge: %v %v", ok, wait)
 	}
 }
 
