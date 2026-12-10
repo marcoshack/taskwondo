@@ -92,6 +92,25 @@ type userResponse struct {
 	PortalProjects       []portalProjectInfo `json:"portal_projects,omitempty"`
 	TotalProjectCount    int                 `json:"total_project_count,omitempty"`
 	NamespaceMemberCount int                 `json:"namespace_member_count,omitempty"`
+	// OAuthClient names the app an OAuth principal acts through; absent for
+	// web sessions and API keys.
+	OAuthClient *oauthClientInfo `json:"oauth_client,omitempty"`
+}
+
+type oauthClientInfo struct {
+	ClientID   string `json:"client_id"`
+	ClientName string `json:"client_name"`
+}
+
+// requiresWebSession refuses API keys and OAuth tokens on the routes that
+// mint or change web-session credentials, so a key can never become a
+// browser session.
+func requiresWebSession(w http.ResponseWriter, info *model.AuthInfo) bool {
+	if info.IsWebSession() {
+		return true
+	}
+	writeErrorKeyed(w, http.StatusForbidden, CodeForbidden, "requires_web_session", "this action requires a web session", nil)
+	return false
 }
 
 func toUserResponse(u *model.User) userResponse {
@@ -171,6 +190,10 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !requiresWebSession(w, info) {
+		return
+	}
+
 	token, err := h.auth.Refresh(r.Context(), info)
 	if err != nil {
 		if errors.Is(err, model.ErrAccountDisabled) {
@@ -204,6 +227,9 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 
 	resp := toUserResponse(user)
 	h.populatePortalProjects(r.Context(), info.UserID, &resp)
+	if info.IsOAuth() {
+		resp.OAuthClient = &oauthClientInfo{ClientID: info.ClientID, ClientName: info.KeyName}
+	}
 
 	writeData(w, http.StatusOK, resp)
 }
@@ -559,6 +585,10 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	info := model.AuthInfoFromContext(r.Context())
 	if info == nil {
 		writeError(w, http.StatusUnauthorized, CodeUnauthorized, "not authenticated")
+		return
+	}
+
+	if !requiresWebSession(w, info) {
 		return
 	}
 
