@@ -274,6 +274,23 @@ func TestDBOAuthMigrationsUpAndDown(t *testing.T) {
 	if err != nil || len(mcp.RedirectURIs) != 2 || mcp.AllowedResources[0] != "api" {
 		t.Fatalf("first-party client: %+v %v", mcp, err)
 	}
+	indexCount := func() int {
+		var n int
+		_ = db.QueryRow(`SELECT count(*) FROM pg_indexes WHERE indexname = 'idx_oauth_clients_registered_by_ip'`).Scan(&n)
+		return n
+	}
+	if err := database.MigrateTo(ctx, db, 65); err != nil {
+		t.Fatalf("migrating to 65: %v", err)
+	}
+	if n := indexCount(); n != 1 {
+		t.Fatalf("registered_by_ip index at 65: %d", n)
+	}
+	if err := database.MigrateTo(ctx, db, 64); err != nil {
+		t.Fatalf("migrating down to 64: %v", err)
+	}
+	if n := indexCount(); n != 0 {
+		t.Fatalf("registered_by_ip index survives 65 down: %d", n)
+	}
 	// Run 64 down and up again, then 63 down: the schema must go back cleanly.
 	if err := database.MigrateTo(ctx, db, 63); err != nil {
 		t.Fatalf("migrating down to 63: %v", err)
@@ -729,6 +746,95 @@ func TestDBOAuthExchangeParentJoin(t *testing.T) {
 	}
 	if n := f.count(`SELECT count(*) FROM oauth_tokens WHERE token_hash = $1`, service.HashOAuthSecret(child2.AccessToken)); n != 0 {
 		t.Fatal("child survives the deletion of its parent")
+	}
+}
+
+// Registration counts an address's never-consented clients of the last 24
+// hours and refuses the one over OAUTH_REGISTER_MAX_PENDING_PER_IP; the
+// count reads the registered_by_ip index.
+func TestDBOAuthRegisterPendingCapPerIP(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	svc := service.NewOAuthServerService(f.repo, f.users, nil, service.OAuthServerConfig{
+		Enabled: true, Issuer: testIssuer, MCPResource: testIssuer + "/mcp", ClientSecrets: []string{testSecret},
+		RegisterMaxPendingPerIP: 2,
+	})
+	const ip, other = "198.51.100.7", "2001:db8:1:2::/64"
+	cb := "https://connector.example.com/callback"
+	register := func(from string) (*model.OAuthClient, error) {
+		return svc.Register(ctx, service.RegisterRequest{RedirectURIs: []string{cb}}, from)
+	}
+	first, err := register(ip)
+	if err != nil {
+		t.Fatalf("register 1: %v", err)
+	}
+	second, err := register(ip)
+	if err != nil {
+		t.Fatalf("register 2: %v", err)
+	}
+	var oe *service.OAuthError
+	if _, err := register(ip); !errors.As(err, &oe) || oe.Status != 503 || oe.Code != "temporarily_unavailable" || oe.RetryAfter == 0 {
+		t.Fatalf("over the per-address cap: %v", err)
+	}
+	if _, err := register(other); err != nil {
+		t.Fatalf("another address: %v", err)
+	}
+	if n := f.count(`SELECT count(*) FROM oauth_clients WHERE registered_by_ip = $1`, ip); n != 2 {
+		t.Fatalf("clients from %s: %d", ip, n)
+	}
+	countFrom := func(addr string) int {
+		n, err := f.repo.CountPendingDynamicClientsFromIP(ctx, addr, time.Now().Add(-service.PendingDynamicClientTTL))
+		if err != nil {
+			t.Fatalf("counting: %v", err)
+		}
+		return n
+	}
+	if n := countFrom(ip); n != 2 {
+		t.Fatalf("pending from %s: %d", ip, n)
+	}
+	if n := countFrom(other); n != 1 {
+		t.Fatalf("pending from %s: %d", other, n)
+	}
+	// A consented client and one older than 24 hours no longer count.
+	f.authorize(f.user, first.ID, cb)
+	if _, err := f.db.Exec(`UPDATE oauth_clients SET created_at = now() - interval '25 hours' WHERE id = $1`, second.ID); err != nil {
+		t.Fatalf("aging: %v", err)
+	}
+	if n := countFrom(ip); n != 0 {
+		t.Fatalf("pending from %s after consent and aging: %d", ip, n)
+	}
+	if _, err := register(ip); err != nil {
+		t.Fatalf("register after room freed: %v", err)
+	}
+
+	// The planner can answer the count from the index (sequential scans
+	// discouraged, since a handful of rows would always be scanned).
+	conn, err := f.db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SET enable_seqscan = off`); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	rows, err := conn.QueryContext(ctx, `EXPLAIN SELECT count(*) FROM oauth_clients c
+		 WHERE c.registered_by_ip = $1 AND c.created_at > $2
+		   AND c.first_party = false AND c.id LIKE 'tc\_%'
+		   AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = c.id)`, ip, time.Now().Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		plan.WriteString(line + "\n")
+	}
+	if !strings.Contains(plan.String(), "idx_oauth_clients_registered_by_ip") {
+		t.Fatalf("count does not use the registered_by_ip index:\n%s", plan.String())
 	}
 }
 

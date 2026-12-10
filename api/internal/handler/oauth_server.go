@@ -28,7 +28,8 @@ type OAuthServerHandler struct {
 }
 
 // NewOAuthServerHandler creates the handler. clientIP resolves the caller's
-// address (recorded on dynamic registrations).
+// address as the OAuth limiter keys it (an IPv6 client as its /64): it is
+// recorded on dynamic registrations and caps them per address.
 func NewOAuthServerHandler(svc *service.OAuthServerService, clientIP func(*http.Request) string) *OAuthServerHandler {
 	return &OAuthServerHandler{svc: svc, clientIP: clientIP}
 }

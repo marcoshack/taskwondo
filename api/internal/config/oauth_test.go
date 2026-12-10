@@ -25,7 +25,7 @@ func TestLoadOAuthDefaults(t *testing.T) {
 	if !c.Enabled || c.Issuer != "https://taskwondo.example.com" || c.RemoteMCPEnabled() {
 		t.Fatalf("defaults: %+v", c)
 	}
-	if c.RateLimit != 120 || c.RateBurst != 30 || c.RegisterRateLimit != 10 || c.RegisterRateBurst != 5 || c.RegisterMaxPending != 10000 ||
+	if c.RateLimit != 120 || c.RateBurst != 30 || c.RegisterRateLimit != 10 || c.RegisterRateBurst != 5 || c.RegisterMaxPending != 10000 || c.RegisterMaxPendingPerIP != 50 ||
 		c.ExchangeRateLimit != 120 || c.ExchangeRateBurst != 30 || c.ExchangeFailureLimit != 600 || c.ExchangeFailureBurst != 100 {
 		t.Fatalf("limits: %+v", c)
 	}
@@ -40,12 +40,12 @@ func TestLoadOAuthDefaults(t *testing.T) {
 func TestLoadOAuthOverridesAndSwitch(t *testing.T) {
 	c := loadOAuth("http://web:80", envFrom(map[string]string{
 		"OAUTH_SERVER_ENABLED": "false", "OAUTH_RATE_LIMIT": "500", "OAUTH_RATE_BURST": "x",
-		"OAUTH_REGISTER_RATE_LIMIT": "7", "OAUTH_REGISTER_RATE_BURST": "3", "OAUTH_REGISTER_MAX_PENDING": "50",
+		"OAUTH_REGISTER_RATE_LIMIT": "7", "OAUTH_REGISTER_RATE_BURST": "3", "OAUTH_REGISTER_MAX_PENDING": "50", "OAUTH_REGISTER_MAX_PENDING_PER_IP": "4",
 		"OAUTH_EXCHANGE_RATE_LIMIT": "9", "OAUTH_EXCHANGE_RATE_BURST": "8",
 		"OAUTH_EXCHANGE_FAILURE_LIMIT": "6", "OAUTH_EXCHANGE_FAILURE_BURST": "-1",
 	}))
 	if c.Enabled || c.Issuer != "http://web" || c.RateLimit != 500 || c.RateBurst != 30 || c.RegisterRateLimit != 7 ||
-		c.RegisterRateBurst != 3 || c.RegisterMaxPending != 50 || c.ExchangeRateLimit != 9 || c.ExchangeRateBurst != 8 || c.ExchangeFailureLimit != 6 || c.ExchangeFailureBurst != 100 {
+		c.RegisterRateBurst != 3 || c.RegisterMaxPending != 50 || c.RegisterMaxPendingPerIP != 4 || c.ExchangeRateLimit != 9 || c.ExchangeRateBurst != 8 || c.ExchangeFailureLimit != 6 || c.ExchangeFailureBurst != 100 {
 		t.Fatalf("overrides: %+v", c)
 	}
 	if !strings.Contains(logsOf(c), "oauth: authorization server off") {

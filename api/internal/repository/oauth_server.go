@@ -646,6 +646,22 @@ func (r *OAuthServerRepository) CountPendingDynamicClients(ctx context.Context, 
 	return n, nil
 }
 
+// CountPendingDynamicClientsFromIP counts dynamically registered clients
+// registered from ip after createdAfter that have no grant. The partial index
+// idx_oauth_clients_registered_by_ip serves it.
+func (r *OAuthServerRepository) CountPendingDynamicClientsFromIP(ctx context.Context, ip string, createdAfter time.Time) (int, error) {
+	var n int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT count(*) FROM oauth_clients c
+		 WHERE c.registered_by_ip = $1 AND c.created_at > $2
+		   AND c.first_party = false AND c.id LIKE 'tc\_%'
+		   AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = c.id)`, ip, createdAfter).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("counting pending oauth clients for an address: %w", err)
+	}
+	return n, nil
+}
+
 func (r *OAuthServerRepository) execCount(ctx context.Context, what, query string) (int64, error) {
 	res, err := r.db.ExecContext(ctx, query)
 	if err != nil {

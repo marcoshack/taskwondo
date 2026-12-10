@@ -23,6 +23,7 @@ const (
 	DefaultOAuthRegisterRateLimit    = 10
 	DefaultOAuthRegisterRateBurst    = 5
 	DefaultOAuthRegisterMaxPending   = 10000
+	DefaultOAuthRegisterMaxPendingIP = 50
 	DefaultOAuthExchangeRateLimit    = 120
 	DefaultOAuthExchangeRateBurst    = 30
 	DefaultOAuthExchangeFailureRate  = 600
@@ -45,6 +46,10 @@ type OAuthConfig struct {
 	// RegisterMaxPending caps the live never-consented dynamic clients
 	// (OAUTH_REGISTER_MAX_PENDING); beyond it registration answers 503.
 	RegisterMaxPending int
+	// RegisterMaxPendingPerIP caps them per registering address
+	// (OAUTH_REGISTER_MAX_PENDING_PER_IP), so one address cannot fill the
+	// global cap; beyond it registration answers 503.
+	RegisterMaxPendingPerIP int
 
 	// ClientSecrets holds the valid taskwondo-mcp-remote secrets: the current
 	// one and, mid-rotation, the previous one. Empty means remote MCP is off.
@@ -97,16 +102,17 @@ func validClientSecret(s string) bool {
 
 func loadOAuth(baseURL string, getenv func(string) string) OAuthConfig {
 	c := OAuthConfig{
-		Enabled:              true,
-		RateLimit:            positiveInt(getenv, "OAUTH_RATE_LIMIT", DefaultOAuthRateLimit),
-		RateBurst:            positiveInt(getenv, "OAUTH_RATE_BURST", DefaultOAuthRateBurst),
-		RegisterRateLimit:    positiveInt(getenv, "OAUTH_REGISTER_RATE_LIMIT", DefaultOAuthRegisterRateLimit),
-		RegisterRateBurst:    positiveInt(getenv, "OAUTH_REGISTER_RATE_BURST", DefaultOAuthRegisterRateBurst),
-		RegisterMaxPending:   positiveInt(getenv, "OAUTH_REGISTER_MAX_PENDING", DefaultOAuthRegisterMaxPending),
-		ExchangeRateLimit:    positiveInt(getenv, "OAUTH_EXCHANGE_RATE_LIMIT", DefaultOAuthExchangeRateLimit),
-		ExchangeRateBurst:    positiveInt(getenv, "OAUTH_EXCHANGE_RATE_BURST", DefaultOAuthExchangeRateBurst),
-		ExchangeFailureLimit: positiveInt(getenv, "OAUTH_EXCHANGE_FAILURE_LIMIT", DefaultOAuthExchangeFailureRate),
-		ExchangeFailureBurst: positiveInt(getenv, "OAUTH_EXCHANGE_FAILURE_BURST", DefaultOAuthExchangeFailureBurst),
+		Enabled:                 true,
+		RateLimit:               positiveInt(getenv, "OAUTH_RATE_LIMIT", DefaultOAuthRateLimit),
+		RateBurst:               positiveInt(getenv, "OAUTH_RATE_BURST", DefaultOAuthRateBurst),
+		RegisterRateLimit:       positiveInt(getenv, "OAUTH_REGISTER_RATE_LIMIT", DefaultOAuthRegisterRateLimit),
+		RegisterRateBurst:       positiveInt(getenv, "OAUTH_REGISTER_RATE_BURST", DefaultOAuthRegisterRateBurst),
+		RegisterMaxPending:      positiveInt(getenv, "OAUTH_REGISTER_MAX_PENDING", DefaultOAuthRegisterMaxPending),
+		RegisterMaxPendingPerIP: positiveInt(getenv, "OAUTH_REGISTER_MAX_PENDING_PER_IP", DefaultOAuthRegisterMaxPendingIP),
+		ExchangeRateLimit:       positiveInt(getenv, "OAUTH_EXCHANGE_RATE_LIMIT", DefaultOAuthExchangeRateLimit),
+		ExchangeRateBurst:       positiveInt(getenv, "OAUTH_EXCHANGE_RATE_BURST", DefaultOAuthExchangeRateBurst),
+		ExchangeFailureLimit:    positiveInt(getenv, "OAUTH_EXCHANGE_FAILURE_LIMIT", DefaultOAuthExchangeFailureRate),
+		ExchangeFailureBurst:    positiveInt(getenv, "OAUTH_EXCHANGE_FAILURE_BURST", DefaultOAuthExchangeFailureBurst),
 	}
 	if on, ok := parseSwitch(getenv("OAUTH_SERVER_ENABLED")); ok {
 		c.Enabled = on

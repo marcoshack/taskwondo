@@ -331,22 +331,25 @@ func main() {
 	cfg.OAuth.LogStartup(log.Logger)
 	oauthRepo := repository.NewOAuthServerRepository(db)
 	oauthService := service.NewOAuthServerService(oauthRepo, userRepo, systemSettingRepo, service.OAuthServerConfig{
-		Enabled:              cfg.OAuth.Enabled,
-		Issuer:               cfg.OAuth.Issuer,
-		MCPResource:          cfg.OAuth.MCPResource,
-		ClientSecrets:        cfg.OAuth.ClientSecrets,
-		ExchangeRateLimit:    cfg.OAuth.ExchangeRateLimit,
-		ExchangeRateBurst:    cfg.OAuth.ExchangeRateBurst,
-		ExchangeFailureLimit: cfg.OAuth.ExchangeFailureLimit,
-		ExchangeFailureBurst: cfg.OAuth.ExchangeFailureBurst,
-		RegisterMaxPending:   cfg.OAuth.RegisterMaxPending,
+		Enabled:                 cfg.OAuth.Enabled,
+		Issuer:                  cfg.OAuth.Issuer,
+		MCPResource:             cfg.OAuth.MCPResource,
+		ClientSecrets:           cfg.OAuth.ClientSecrets,
+		ExchangeRateLimit:       cfg.OAuth.ExchangeRateLimit,
+		ExchangeRateBurst:       cfg.OAuth.ExchangeRateBurst,
+		ExchangeFailureLimit:    cfg.OAuth.ExchangeFailureLimit,
+		ExchangeFailureBurst:    cfg.OAuth.ExchangeFailureBurst,
+		RegisterMaxPending:      cfg.OAuth.RegisterMaxPending,
+		RegisterMaxPendingPerIP: cfg.OAuth.RegisterMaxPendingPerIP,
 	})
 	// Credential resets sign the user out of every connected app.
 	authService.SetOAuthRevoker(oauthService)
 	adminService.SetOAuthRevoker(oauthService)
 
 	clientIPs := middleware.NewClientIPResolver(cfg.TrustedProxies, cfg.TrustedProxyHops)
-	oauth := handler.NewOAuthServerHandler(oauthService, clientIPs.IP)
+	// Registrations are recorded and capped under the OAuth limiter's key:
+	// the client address, IPv6 clients as their /64.
+	oauth := handler.NewOAuthServerHandler(oauthService, clientIPs.IPKey64)
 	authOpts := middleware.AuthOptions{OAuth: oauthService}
 	if cfg.OAuth.Enabled {
 		authOpts.ResourceMetadataURL = oauthService.ResourceMetadataURL()

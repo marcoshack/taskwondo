@@ -173,6 +173,52 @@ func TestOAuthRegisterPendingCap(t *testing.T) {
 	e.registerConnector("Four")
 }
 
+// One address cannot hold more than its share of never-consented clients, so
+// it cannot fill the global cap and lock everyone else out.
+func TestOAuthRegisterPendingCapPerIP(t *testing.T) {
+	e := newOAuthEnv(t, withRemoteMCP(), withRegisterMaxPendingPerIP(2), withRegisterMaxPending(4))
+	const other = "198.51.100.7"
+	registerFrom := func(ip string) *httptest.ResponseRecorder {
+		return e.postJSON("/api/v1/oauth/register",
+			map[string]any{"client_name": "x", "redirect_uris": []string{testConnectorCB}}, header(testClientIPHeader, ip))
+	}
+	first := e.registerConnector("One")
+	e.registerConnector("Two")
+	w := e.register(map[string]any{"client_name": "Three", "redirect_uris": []string{testConnectorCB}})
+	if c, _ := oauthError(t, w); w.Code != 503 || c != "temporarily_unavailable" || w.Header().Get("Retry-After") == "" ||
+		w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("over the per-address cap: %d %s %v", w.Code, w.Body.String(), w.Header())
+	}
+	if !strings.Contains(e.logs.String(), "too many never-consented clients from one address") {
+		t.Fatalf("per-address refusal not logged: %s", e.logs.String())
+	}
+	if n := len(e.repo.clients); n != 4 { // two first-party + two dynamic
+		t.Fatalf("refused registration stored a client: %d clients", n)
+	}
+	// Another address still registers; the global cap (4) is not reached.
+	if w := registerFrom(other); w.Code != 201 {
+		t.Fatalf("another address: %d %s", w.Code, w.Body.String())
+	}
+	// A consent frees the address's room.
+	e.authorizeFor(first, testConnectorCB)
+	e.registerConnector("Three")
+	if w := e.register(map[string]any{"redirect_uris": []string{testConnectorCB}}); w.Code != 503 {
+		t.Fatalf("per-address cap after one consent: %d", w.Code)
+	}
+	// Past 24 hours the address's clients no longer count.
+	e.advance(24*time.Hour + time.Second)
+	e.registerConnector("Four")
+	// The global cap still applies across addresses: 4 pending now.
+	for _, ip := range []string{other, other, "192.0.2.1"} {
+		if w := registerFrom(ip); w.Code != 201 {
+			t.Fatalf("from %s: %d %s", ip, w.Code, w.Body.String())
+		}
+	}
+	if w := registerFrom("192.0.2.2"); w.Code != 503 {
+		t.Fatalf("global cap with every address under its own: %d", w.Code)
+	}
+}
+
 func TestOAuthRegisterCountFailureIsRetryable(t *testing.T) {
 	e := newOAuthEnv(t, withRemoteMCP())
 	e.repo.fail = errors.New("db down")

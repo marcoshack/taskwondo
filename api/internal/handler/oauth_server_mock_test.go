@@ -103,10 +103,22 @@ func (m *memOAuthRepo) CreateClient(_ context.Context, c *model.OAuthClient) err
 	})
 }
 
-func (m *memOAuthRepo) CountPendingDynamicClients(_ context.Context, createdAfter time.Time) (int, error) {
+func (m *memOAuthRepo) CountPendingDynamicClients(ctx context.Context, createdAfter time.Time) (int, error) {
+	return m.countPending(ctx, "", createdAfter)
+}
+
+func (m *memOAuthRepo) CountPendingDynamicClientsFromIP(ctx context.Context, ip string, createdAfter time.Time) (int, error) {
+	return m.countPending(ctx, ip, createdAfter)
+}
+
+// countPending counts never-consented dynamic clients, from ip when set.
+func (m *memOAuthRepo) countPending(_ context.Context, ip string, createdAfter time.Time) (int, error) {
 	n := 0
 	err := m.locked(func(tx *memTx) error {
 		for _, c := range m.clients {
+			if ip != "" && (c.RegisteredByIP == nil || *c.RegisteredByIP != ip) {
+				continue
+			}
 			if c.FirstParty || !strings.HasPrefix(c.ID, model.OAuthDynamicClientPrefix) || !c.CreatedAt.After(createdAfter) {
 				continue
 			}

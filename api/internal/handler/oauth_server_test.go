@@ -94,6 +94,14 @@ func withRegisterMaxPending(n int) envOption {
 	return func(c *service.OAuthServerConfig) { c.RegisterMaxPending = n }
 }
 
+func withRegisterMaxPendingPerIP(n int) envOption {
+	return func(c *service.OAuthServerConfig) { c.RegisterMaxPendingPerIP = n }
+}
+
+// testClientIPHeader sets the client address the test router's OAuth handler
+// resolves (203.0.113.9 without it).
+const testClientIPHeader = "X-Test-Client-IP"
+
 func withServerOff() envOption {
 	return func(c *service.OAuthServerConfig) { c.Enabled = false }
 }
@@ -168,7 +176,12 @@ func (e *oauthEnv) apiKey(u *model.User, perm string) string {
 func okHandler(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }
 
 func (e *oauthEnv) buildRouter() http.Handler {
-	h := NewOAuthServerHandler(e.svc, func(r *http.Request) string { return "203.0.113.9" })
+	h := NewOAuthServerHandler(e.svc, func(r *http.Request) string {
+		if ip := r.Header.Get(testClientIPHeader); ip != "" {
+			return ip
+		}
+		return "203.0.113.9"
+	})
 	authH := NewAuthHandler(e.authSvc, nil, nil, nil, testOAuthIssuer)
 	opts := middleware.AuthOptions{OAuth: e.svc}
 	if e.cfg.Enabled {

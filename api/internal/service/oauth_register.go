@@ -15,14 +15,17 @@ import (
 
 // Registration bounds. A never-consented dynamic client lives
 // PendingDynamicClientTTL (the cleanup worker deletes it after that), at most
-// DefaultRegisterMaxPending of them at once (OAUTH_REGISTER_MAX_PENDING), and
-// a client's redirect URIs total at most maxRegisteredRedirectBytes.
+// DefaultRegisterMaxPending of them at once (OAUTH_REGISTER_MAX_PENDING) and
+// DefaultRegisterMaxPendingPerIP from one address
+// (OAUTH_REGISTER_MAX_PENDING_PER_IP), and a client's redirect URIs total at
+// most maxRegisteredRedirectBytes.
 const (
-	maxRegisteredRedirectURIs  = 10
-	maxRegisteredRedirectBytes = 4096
-	PendingDynamicClientTTL    = 24 * time.Hour
-	DefaultRegisterMaxPending  = 10000
-	registerFullRetryAfter     = 600
+	maxRegisteredRedirectURIs      = 10
+	maxRegisteredRedirectBytes     = 4096
+	PendingDynamicClientTTL        = 24 * time.Hour
+	DefaultRegisterMaxPending      = 10000
+	DefaultRegisterMaxPendingPerIP = 50
+	registerFullRetryAfter         = 600
 )
 
 // RegisterRequest is an RFC 7591 registration body; other fields are ignored.
@@ -32,7 +35,8 @@ type RegisterRequest struct {
 }
 
 // Register creates a dynamic client for the MCP resource. The caller must
-// check RemoteMCPEnabled first. ip is recorded for abuse triage.
+// check RemoteMCPEnabled first. ip, the caller's address as the OAuth limiter
+// keys it, is recorded for abuse triage and caps registrations per address.
 func (s *OAuthServerService) Register(ctx context.Context, req RegisterRequest, ip string) (*model.OAuthClient, error) {
 	if len(req.RedirectURIs) == 0 || len(req.RedirectURIs) > maxRegisteredRedirectURIs {
 		return nil, oauthErr(400, "invalid_redirect_uri", "between one and ten redirect_uris are required")
@@ -58,11 +62,26 @@ func (s *OAuthServerService) Register(ctx context.Context, req RegisterRequest, 
 		return nil, oauthErr(400, "invalid_redirect_uri", "redirect_uris may total at most 4096 bytes")
 	}
 
+	// A cap per address on clients nobody has consented to yet, checked
+	// first so that one address cannot fill the global cap below and lock
+	// every new connector sign-up out for a day.
+	cutoff := s.now().Add(-PendingDynamicClientTTL)
+	if ip != "" {
+		fromIP, err := s.repo.CountPendingDynamicClientsFromIP(ctx, ip, cutoff)
+		if err != nil {
+			return nil, storageErr("counting pending oauth clients for an address", err)
+		}
+		if fromIP >= s.registerMaxPendingPerIP() {
+			log.Ctx(ctx).Warn().Int("pending", fromIP).Str("ip", ip).Msg("oauth: registration refused, too many never-consented clients from one address")
+			return nil, &OAuthError{Status: 503, Code: "temporarily_unavailable", RetryAfter: registerFullRetryAfter}
+		}
+	}
+
 	// A global cap on clients nobody has consented to yet, so a flood of
 	// registrations from many addresses cannot grow the table without
-	// bound. The count and the insert are not atomic: the cap is a bound,
-	// not an exact limit.
-	pending, err := s.repo.CountPendingDynamicClients(ctx, s.now().Add(-PendingDynamicClientTTL))
+	// bound. The counts and the insert are not atomic: the caps are bounds,
+	// not exact limits.
+	pending, err := s.repo.CountPendingDynamicClients(ctx, cutoff)
 	if err != nil {
 		return nil, storageErr("counting pending oauth clients", err)
 	}
@@ -101,6 +120,13 @@ func (s *OAuthServerService) registerMaxPending() int {
 		return s.cfg.RegisterMaxPending
 	}
 	return DefaultRegisterMaxPending
+}
+
+func (s *OAuthServerService) registerMaxPendingPerIP() int {
+	if s.cfg.RegisterMaxPendingPerIP > 0 {
+		return s.cfg.RegisterMaxPendingPerIP
+	}
+	return DefaultRegisterMaxPendingPerIP
 }
 
 // SanitizeClientName strips Unicode control and format characters (bidi
