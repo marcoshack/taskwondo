@@ -4,15 +4,19 @@ import { Navigate, useLocation } from 'react-router-dom'
 import { useTranslation, Trans } from 'react-i18next'
 import { useQuery } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
-import { AlertTriangle, Laptop, ShieldCheck } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, Laptop, RotateCw, ShieldCheck } from 'lucide-react'
 import { useAuth } from '@/contexts/AuthContext'
 import { Button } from '@/components/ui/Button'
 import { Spinner } from '@/components/ui/Spinner'
 import { PoweredByFooter } from '@/components/PoweredByFooter'
 import { getConsentInfo, isConsentRedirect, submitConsent } from '@/api/oauth'
-import type { AuthorizeDecision, ConsentInfo } from '@/api/oauth'
+import type { AuthorizeDecision, ConsentInfo, ConsentRedirect } from '@/api/oauth'
 import { getLocalizedError } from '@/utils/apiError'
-import { isIncompleteRequest, readAuthorizeRequest } from '@/utils/authorizeRequest'
+import {
+  followsErrorRedirectAutomatically,
+  isIncompleteRequest,
+  readAuthorizeRequest,
+} from '@/utils/authorizeRequest'
 import { isHttpUrl, withNext } from '@/utils/safeNext'
 
 // The consent page of Taskwondo's OAuth authorization server
@@ -24,10 +28,16 @@ import { isHttpUrl, withNext } from '@/utils/safeNext'
 //   are and never rendered; what the user reads comes from the API.
 // - The only URL the page ever navigates to is the API's `redirect_to`, and
 //   only when it is http(s). Nothing is built from `redirect_uri` here.
+// - A step-2 error is followed automatically only for first-party apps and
+//   loopback redirects. A connector's off-site redirect waits for a click, so
+//   a self-registered client can't turn this page into an open redirector.
+// - The decision names the account the page showed; if another tab signed in
+//   as someone else meanwhile, the server refuses instead of granting them.
 // - Consent is always asked, first-party apps included.
 
 const PASSWORD_CHANGE_REQUIRED = 'oauth_password_change_required'
 const SERVER_DISABLED = 'oauth_server_disabled'
+const ACCOUNT_CHANGED = 'oauth_account_changed'
 
 /** The API's `error_key` and HTTP status, when the error came from the API. */
 function apiFailure(err: unknown): { status?: number; key?: string } {
@@ -82,6 +92,51 @@ function ConsentNotice({ title, message }: { title: string; message: string }) {
   )
 }
 
+/** The host to name on the "Return to" button: the server's, else the URL's. */
+function errorRedirectHost(redirect: ConsentRedirect): string {
+  if (redirect.redirect_host) return redirect.redirect_host
+  try {
+    return new URL(redirect.redirect_to).host
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * A connector's request failed a check that is reported back to the app
+ * (scope, resource, PKCE…). Its redirect is some site on the internet, so the
+ * user is told where it goes and decides whether to go back there.
+ */
+function ConnectorErrorNotice({ redirect }: { redirect: ConsentRedirect }) {
+  const { t } = useTranslation()
+  const host = errorRedirectHost(redirect)
+  return (
+    <ConsentLayout>
+      <ConsentCard>
+        <h1 className="text-xl font-bold text-gray-900 dark:text-gray-100 mb-3 text-center">
+          {t('oauthAuthorize.errorTitle')}
+        </h1>
+        <p role="alert" className="text-sm text-gray-600 dark:text-gray-400 text-center" data-testid="oauth-consent-redirect-error">
+          <Trans i18nKey="oauthAuthorize.connectorRequestError" components={{ host: <Emphasis text={host} mono /> }} />
+        </p>
+        <p className="mt-2 text-xs text-gray-500 dark:text-gray-400 text-center font-mono break-all">
+          {t('oauthAuthorize.errorCode', { code: redirect.redirect_error })}
+        </p>
+        <div className="mt-6 flex justify-center">
+          <Button
+            variant="secondary"
+            onClick={() => window.location.assign(redirect.redirect_to)}
+            data-testid="oauth-consent-return-button"
+          >
+            <ArrowLeft className="h-4 w-4 mr-2" aria-hidden="true" />
+            <span className="break-all">{t('oauthAuthorize.returnToHost', { host })}</span>
+          </Button>
+        </div>
+      </ConsentCard>
+    </ConsentLayout>
+  )
+}
+
 function Waiting({ message }: { message?: string }) {
   return (
     <ConsentLayout>
@@ -121,6 +176,7 @@ export function OAuthAuthorizePage() {
   const [decision, setDecision] = useState<AuthorizeDecision | null>(null)
   const [redirecting, setRedirecting] = useState(false)
   const [submitError, setSubmitError] = useState('')
+  const [accountChanged, setAccountChanged] = useState(false)
   // Double-submit guard that holds even before React re-renders the buttons.
   const submitted = useRef(false)
   const followedErrorRedirect = useRef(false)
@@ -128,14 +184,16 @@ export function OAuthAuthorizePage() {
   const loadFailure = consent.isError ? apiFailure(consent.error) : {}
   const errorRedirect = consent.data && isConsentRedirect(consent.data) ? consent.data : null
   const errorRedirectSafe = errorRedirect !== null && isHttpUrl(errorRedirect.redirect_to)
+  const errorRedirectAuto = errorRedirectSafe && followsErrorRedirectAutomatically(errorRedirect)
 
-  // A step-2 error (bad scope, resource, PKCE…) goes straight back to the app
-  // with the error the API put on `redirect_to`; Allow is never shown.
+  // A step-2 error (bad scope, resource, PKCE…) from a first-party or loopback
+  // app goes straight back to it with the error the API put on `redirect_to`;
+  // Allow is never shown.
   useEffect(() => {
-    if (!errorRedirect || !errorRedirectSafe || followedErrorRedirect.current) return
+    if (!errorRedirect || !errorRedirectAuto || followedErrorRedirect.current) return
     followedErrorRedirect.current = true
     window.location.assign(errorRedirect.redirect_to)
-  }, [errorRedirect, errorRedirectSafe])
+  }, [errorRedirect, errorRedirectAuto])
 
   // The server knows of a pending forced password change this tab may not
   // (it is not kept across reloads). Changing it comes first; `next` brings
@@ -178,6 +236,7 @@ export function OAuthAuthorizePage() {
     if (!errorRedirectSafe) {
       return <ConsentNotice title={t('oauthAuthorize.errorTitle')} message={t('oauthAuthorize.badRedirect')} />
     }
+    if (!errorRedirectAuto) return <ConnectorErrorNotice redirect={errorRedirect} />
     return <Waiting message={t('oauthAuthorize.returning')} />
   }
 
@@ -191,7 +250,7 @@ export function OAuthAuthorizePage() {
     setDecision(choice)
     setSubmitError('')
     try {
-      const target = await submitConsent(params, choice)
+      const target = await submitConsent(params, choice, user.id)
       if (!isHttpUrl(target)) {
         setSubmitError(t('oauthAuthorize.badRedirect'))
         return
@@ -199,8 +258,17 @@ export function OAuthAuthorizePage() {
       setRedirecting(true)
       window.location.href = target
     } catch (err) {
-      if (apiFailure(err).key === PASSWORD_CHANGE_REQUIRED) {
+      const key = apiFailure(err).key
+      if (key === PASSWORD_CHANGE_REQUIRED) {
         requirePasswordChange()
+        return
+      }
+      if (key === ACCOUNT_CHANGED) {
+        // The page shows an account this tab is no longer signed in as.
+        // Nothing here is valid any more: only a reload can continue.
+        setSubmitError(t(`errors.${ACCOUNT_CHANGED}`))
+        setAccountChanged(true)
+        setDecision(null)
         return
       }
       setSubmitError(getLocalizedError(err, t, 'oauthAuthorize.submitError'))
@@ -293,16 +361,23 @@ export function OAuthAuthorizePage() {
           </p>
         )}
 
-        <div className="flex gap-3">
-          <Button variant="secondary" className="flex-1" onClick={() => decide('deny')} disabled={busy}>
-            {decision === 'deny' && <Spinner size="sm" className="mr-2" />}
-            {t('oauthAuthorize.deny')}
+        {accountChanged ? (
+          <Button className="w-full" onClick={() => window.location.reload()}>
+            <RotateCw className="h-4 w-4 mr-2" aria-hidden="true" />
+            {t('oauthAuthorize.reload')}
           </Button>
-          <Button className="flex-1" onClick={() => decide('allow')} disabled={busy}>
-            {decision === 'allow' && <Spinner size="sm" className="mr-2 text-white" />}
-            {t('oauthAuthorize.allow')}
-          </Button>
-        </div>
+        ) : (
+          <div className="flex gap-3">
+            <Button variant="secondary" className="flex-1" onClick={() => decide('deny')} disabled={busy}>
+              {decision === 'deny' && <Spinner size="sm" className="mr-2" />}
+              {t('oauthAuthorize.deny')}
+            </Button>
+            <Button className="flex-1" onClick={() => decide('allow')} disabled={busy}>
+              {decision === 'allow' && <Spinner size="sm" className="mr-2 text-white" />}
+              {t('oauthAuthorize.allow')}
+            </Button>
+          </div>
+        )}
       </ConsentCard>
     </ConsentLayout>
   )
