@@ -1,3 +1,40 @@
+# Unreleased
+
+Browser sign-in for apps through a new OAuth 2.1 authorization server — the MCP server now gets a revocable, per-device session instead of minting a permanent API key — and an optional remote MCP server that lets Claude.ai, ChatGPT and other hosted assistants use Taskwondo as a connector.
+
+## New Features
+
+- **Browser sign-in creates a revocable session** — the MCP server's `login` tool now signs in through an OAuth consent page and gets short-lived, refreshing tokens instead of a permanent `CLI: claude-code` API key. Each sign-in is one session per device; `logout` actually ends it on the server
+- **Connected apps** — a new tab under **Preferences → Authentication** lists every app signed in to your account, each device session under it with its user agent and last use; sign one device out or revoke the app
+- **Remote MCP server (optional)** — `taskwondo-mcp serve` serves the same tools at `https://<your Taskwondo>/mcp` for Claude.ai (Settings → Connectors → Add custom connector), ChatGPT (developer mode connectors) and any MCP client that implements the MCP authorization spec. Connectors register themselves, users approve them on the consent page (which shows the host the connector connects from), and they appear under Connected apps. Their tokens work only at `/mcp`; the remote server never forwards them to the API. Off by default; see "For operators" below
+- **Remote-mode tools** — attachments are uploaded and downloaded inline (up to 10 MiB), and every namespace-aware tool takes an optional `namespace` argument (also in the local server, where it overrides `set_namespace` for one call)
+
+## For existing users
+
+- **Your API keys keep working**, including the `CLI: claude-code` keys older MCP builds created, and an MCP server that already has one keeps using it until you run `login` again. After that you can delete the old keys under **Preferences → Authentication → API Keys**
+- **Older MCP builds keep working unchanged** against this server, and the new MCP build keeps working against older servers (it falls back to the previous sign-in)
+- API keys remain the credential for unattended scripts and machines without a browser (`TASKWONDO_API_KEY`, or the API key field of the Claude Desktop bundle)
+
+## Security
+
+- **API keys can no longer obtain a browser session.** `POST /api/v1/auth/refresh` and `POST /api/v1/auth/change-password` now require a web session; an API key gets `403` (`requires_web_session`). Previously a leaked `twk_` key could be turned into a browser JWT or used to change the account password
+- **Resetting or changing a password signs out every connected app** — the forgot-password reset, an admin password reset, and a user's own password change revoke all of that user's OAuth sessions, including connectors
+- **The API no longer trusts a client-supplied `X-Forwarded-For`.** It used the leftmost entry, which any client can forge through nginx, to pick its rate-limit bucket. It now believes the header only from trusted proxies and takes the first untrusted address from the right (see `TRUSTED_PROXIES` below)
+- **OAuth tokens can't manage credentials** — an app's token is refused on API-key management, password and session routes, consent, Connected apps changes, social-login unlinking, `/admin` and `/metrics`
+
+## For operators
+
+- **`BASE_URL` must be exactly the URL users open** (scheme, host, port, no trailing slash). It is now also the OAuth issuer; on a mismatch, MCP clients fall back to the old sign-in and tell the user to ask you to fix it
+- **Own reverse proxy?** Forward `/.well-known/oauth-*` to the API, or MCP clients quietly keep using the old sign-in (the bundled `nginx.conf` does this). See `MANUAL_INSTALL.md` section 6 for the path table and section 8 for the post-upgrade checks
+- **New: `TRUSTED_PROXIES`** — comma-separated CIDRs whose `X-Forwarded-For` the API believes; the default covers loopback and the private ranges, which fits the bundled nginx and a proxy on the same host or LAN. **Behaviour change:** if another proxy, load balancer or CDN with public addresses sits in front, add its ranges, or every user behind it shares one rate-limit bucket (`MANUAL_INSTALL.md` section 10)
+- **New OAuth settings**: `OAUTH_SERVER_ENABLED` (default `true`; `false` turns the authorization server off and clients use the old sign-in), `OAUTH_RATE_LIMIT` / `OAUTH_RATE_BURST` (default `120` / `30` per IP per minute on the token, revoke and registration endpoints) and `OAUTH_REGISTER_RATE_LIMIT` / `OAUTH_REGISTER_RATE_BURST` (default `10` / `5`)
+- **Remote MCP server** — new image `ghcr.io/marcoshack/taskwondo/mcp`, a `remote-mcp` Compose profile, and `OAUTH_MCP_CLIENT_SECRET` shared by the `api` and `mcp` services. `./install.sh --docker` asks whether to enable it; on an existing install, add `COMPOSE_PROFILES=remote-mcp` and `OAUTH_MCP_CLIENT_SECRET=$(openssl rand -hex 32)` to `.env` and run `docker compose up -d`. It needs a public HTTPS `BASE_URL`. If connectors hit `429` on the token endpoint, raise `OAUTH_RATE_LIMIT`. Secret rotation, turning it off and the install checks are in `MANUAL_INSTALL.md` section 9. The `mcp` container never loads `.env`
+- **`docker/nginx.conf`** gains `resolver 127.0.0.11` and the `/mcp` locations, which answer `404` while the `mcp` container is not running. If you copied the file for a non-Docker setup, see `MANUAL_INSTALL.md` section 6
+- The `api` service in `docker-compose.yml` now has a healthcheck on `/healthz`, and the server release bundle includes `bin/taskwondo-mcp`
+- Database migrations `000063_create_oauth_server` and `000064_remote_mcp` add new tables and nullable columns only; they run automatically on startup
+
+---
+
 # v0.4.1
 
 A Cmd/Ctrl+K command palette that merges navigation with search, macOS development support, a hardened Go API with stricter validation and rate limiting, MCP server binaries cross-compiled for Linux, macOS, and Windows, and an MCPB bundle that now installs on Claude Desktop for macOS.

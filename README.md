@@ -76,6 +76,7 @@ See [more screenshots](docs/overview.md) for a full walkthrough of features.
 ### Authentication & Security
 
 - **JWT + API keys** (`twk_` prefix) for programmatic access
+- **OAuth 2.1 authorization server** — apps such as the MCP server sign in through your browser and get revocable, per-device sessions listed under Connected apps
 - **OAuth login** — Discord, Google, GitHub, Microsoft
 - **System API keys** with per-resource permissions and expiration
 - **Email verification** with invite code support
@@ -83,7 +84,7 @@ See [more screenshots](docs/overview.md) for a full walkthrough of features.
 
 ### Integrations & Monitoring
 
-- **MCP server** (50+ tools) for AI/LLM integration
+- **MCP server** (50+ tools) for AI/LLM integration — local (Claude Code, Claude Desktop) or remote, as a connector for Claude.ai, ChatGPT and other hosted assistants
 - **Prometheus metrics** endpoint with resource count gauges
 
 ### Customization & UI
@@ -102,7 +103,7 @@ See [more screenshots](docs/overview.md) for a full walkthrough of features.
 | Frontend | React + TypeScript + Vite + Tailwind CSS |
 | Storage | S3-compatible ([Silo](https://github.com/pgsty/silo), a MinIO fork, included) |
 | Events | NATS JetStream |
-| Auth | JWT + API keys, optional OAuth (Discord, Google, GitHub, Microsoft) |
+| Auth | JWT + API keys + OAuth 2.1 tokens for apps, optional social login (Discord, Google, GitHub, Microsoft) |
 | Deployment | Docker Compose (5 containers) |
 
 ## Quick Start
@@ -142,7 +143,16 @@ Taskwondo includes an [MCP server](https://modelcontextprotocol.io/) with 50+ to
 - `taskwondo-mcp-windows-amd64.exe` — MCP server binary (Windows/amd64)
 - `taskwondo.mcpb` — MCP bundle for [Claude Desktop](https://claude.ai/download) (Windows + macOS)
 
-The MCP server connects to a running Taskwondo instance via API key. Set the `TASKWONDO_URL` and `TASKWONDO_API_KEY` environment variables, then run the binary as a stdio transport.
+There are two ways to use it:
+
+- **Local** — the binary runs on your machine over stdio, for Claude Code and Claude Desktop. It works with any install, including one on a private network or behind a VPN.
+- **Remote** — the server's operator enables the remote MCP server, and hosted assistants (Claude.ai, ChatGPT and other MCP connectors) use it at `https://<your Taskwondo>/mcp` with nothing installed locally. See [Adding a connector](#adding-a-connector).
+
+### Signing in
+
+The local MCP server signs in through your browser: run its `login` tool, approve the Taskwondo consent page, and it receives a short-lived, refreshing token. Each sign-in is a **session you can revoke** under **Preferences → Authentication → Connected apps**, and the `logout` tool ends it. Nothing permanent is created.
+
+API keys still work, for machines without a browser and for unattended scripts: set `TASKWONDO_API_KEY` (or the API key field of the Claude Desktop bundle) and the server uses the key instead of signing in. Older MCP builds minted a permanent `CLI: claude-code` API key on every browser sign-in; those keys keep working, and once you have signed in again you can delete them under **Preferences → Authentication → API Keys**.
 
 ### Configuring Claude Code
 
@@ -153,15 +163,14 @@ After downloading the MCP binary for your platform (e.g. `taskwondo-mcp-darwin-a
 chmod +x ~/Downloads/taskwondo-mcp-darwin-arm64
 mv ~/Downloads/taskwondo-mcp-darwin-arm64 /usr/local/bin/taskwondo-mcp
 
-# 2. Generate an API key from Taskwondo: User Menu → Preferences → Authentication → API Keys
-
-# 3. Register the server with Claude Code at user scope
+# 2. Register the server with Claude Code at user scope
 claude mcp add taskwondo \
   --scope user \
-  --env TASKWONDO_URL=https://your-instance.example.com \
-  --env TASKWONDO_API_KEY=twk_your_api_key_here \
+  --env TASKWONDO_URL=https://taskwondo.example.com \
   -- taskwondo-mcp
 ```
+
+Then ask Claude to run the Taskwondo `login` tool and approve the page that opens in your browser. To use an API key instead (a machine without a browser), create one under **User Menu → Preferences → Authentication → API Keys** and add `--env TASKWONDO_API_KEY=twk_your_api_key_here` to the command above.
 
 Verify the server is registered and reachable:
 
@@ -169,7 +178,19 @@ Verify the server is registered and reachable:
 claude mcp list
 ```
 
-For Claude Desktop, download the `taskwondo.mcpb` bundle from the [Releases](https://github.com/marcoshack/taskwondo/releases) page and open it — Claude Desktop will prompt for the URL and API key during install.
+For Claude Desktop, download the `taskwondo.mcpb` bundle from the [Releases](https://github.com/marcoshack/taskwondo/releases) page and open it — Claude Desktop prompts for the URL during install. Leave the API key blank to sign in with your browser.
+
+### Adding a connector
+
+When the operator has enabled the remote MCP server (`install.sh` offers it; see [MANUAL_INSTALL.md](MANUAL_INSTALL.md#9-remote-mcp-server)), hosted assistants connect to `https://taskwondo.example.com/mcp` — use your own Taskwondo URL:
+
+- **Claude.ai** (web, desktop and mobile): **Settings → Connectors → Add custom connector**, with the URL `https://taskwondo.example.com/mcp`. Claude finds Taskwondo's sign-in on its own, registers itself and opens the Taskwondo consent page; approve it signed in as the account the tools should act as.
+- **ChatGPT**: in developer mode, create a connector with the MCP server URL `https://taskwondo.example.com/mcp` and OAuth authentication, then approve the consent page the same way.
+- **Any other MCP client** that implements the MCP authorization spec (2025-03-26 or later) works the same way.
+
+The consent page shows the host the connector is connecting from (`claude.ai`, `chatgpt.com`, …): only allow it if that is where you are adding it right now. Each connector then appears under **Preferences → Authentication → Connected apps**, where **Revoke** disconnects it.
+
+The connector platform's servers must be able to reach your Taskwondo over the internet, so an install on a private network or behind VPN-only access can't be used by a hosted connector. Use the local MCP server there.
 
 ## Development
 
