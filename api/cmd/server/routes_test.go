@@ -67,7 +67,9 @@ func testRouter() *chi.Mux {
 // public: no Auth middleware. oauth: authenticated and reachable with an
 // OAuth token. barred: authenticated and refused to OAuth tokens
 // (docs/specs/oauth.md, "What an OAuth token may do"). A new route fails
-// TestEveryRouteIsClassified until it is added here, deliberately.
+// TestEveryRouteIsClassified until it is added here, deliberately: each
+// entry is an exact method and pattern, so a new route under an existing
+// prefix is not classified by accident either.
 var routeClass = map[string]string{
 	"GET /healthz": "public",
 	"GET /readyz":  "public",
@@ -129,26 +131,175 @@ var routeClass = map[string]string{
 	"GET /api/v1/users/search":           "oauth",
 	"POST /api/v1/invites/{code}/accept": "oauth",
 	"GET /api/v1/search":                 "oauth",
-}
 
-// Every namespace, project and portal route, and every admin route, is
-// classified by prefix: the former are the user surface the MCP tools reach,
-// the latter is instance administration.
-func classify(key string) (string, bool) {
-	if c, ok := routeClass[key]; ok {
-		return c, true
-	}
-	_, pattern, _ := strings.Cut(key, " ")
-	switch {
-	case strings.HasPrefix(pattern, "/api/v1/admin/"):
-		return "barred", true
-	case strings.HasPrefix(pattern, "/api/v1/namespaces/"),
-		strings.HasPrefix(pattern, "/api/v1/projects"),
-		strings.HasPrefix(pattern, "/api/v1/{namespace}/projects/"),
-		strings.HasPrefix(pattern, "/api/v1/portal/{namespace}/projects/{projectKey}/"):
-		return "oauth", true
-	}
-	return "", false
+	// Instance administration: barred, every method.
+	"GET /api/v1/admin/api-keys/":                              "barred",
+	"POST /api/v1/admin/api-keys/":                             "barred",
+	"DELETE /api/v1/admin/api-keys/{keyId}":                    "barred",
+	"PATCH /api/v1/admin/api-keys/{keyId}":                     "barred",
+	"GET /api/v1/admin/namespaces":                             "barred",
+	"GET /api/v1/admin/projects":                               "barred",
+	"GET /api/v1/admin/settings/":                              "barred",
+	"GET /api/v1/admin/settings/oauth_config/{provider}/":      "barred",
+	"PUT /api/v1/admin/settings/oauth_config/{provider}/":      "barred",
+	"GET /api/v1/admin/settings/smtp_config/":                  "barred",
+	"PUT /api/v1/admin/settings/smtp_config/":                  "barred",
+	"POST /api/v1/admin/settings/smtp_config/test":             "barred",
+	"DELETE /api/v1/admin/settings/{key}/":                     "barred",
+	"GET /api/v1/admin/settings/{key}/":                        "barred",
+	"PUT /api/v1/admin/settings/{key}/":                        "barred",
+	"GET /api/v1/admin/stats":                                  "barred",
+	"GET /api/v1/admin/users/":                                 "barred",
+	"POST /api/v1/admin/users/":                                "barred",
+	"PATCH /api/v1/admin/users/{userId}/":                      "barred",
+	"GET /api/v1/admin/users/{userId}/projects/":               "barred",
+	"POST /api/v1/admin/users/{userId}/projects/":              "barred",
+	"DELETE /api/v1/admin/users/{userId}/projects/{projectId}": "barred",
+	"PATCH /api/v1/admin/users/{userId}/projects/{projectId}":  "barred",
+	"POST /api/v1/admin/users/{userId}/reset-password":         "barred",
+	"GET /api/v1/admin/workflows/":                             "barred",
+	"POST /api/v1/admin/workflows/":                            "barred",
+	"GET /api/v1/admin/workflows/statuses":                     "barred",
+	"DELETE /api/v1/admin/workflows/{workflowId}/":             "barred",
+	"GET /api/v1/admin/workflows/{workflowId}/":                "barred",
+	"PATCH /api/v1/admin/workflows/{workflowId}/":              "barred",
+	"GET /api/v1/admin/workflows/{workflowId}/transitions":     "barred",
+
+	// Namespaces.
+	"GET /api/v1/namespaces/":                                      "oauth",
+	"POST /api/v1/namespaces/":                                     "oauth",
+	"DELETE /api/v1/namespaces/{slug}/":                            "oauth",
+	"GET /api/v1/namespaces/{slug}/":                               "oauth",
+	"PATCH /api/v1/namespaces/{slug}/":                             "oauth",
+	"GET /api/v1/namespaces/{slug}/invites/":                       "oauth",
+	"POST /api/v1/namespaces/{slug}/invites/":                      "oauth",
+	"DELETE /api/v1/namespaces/{slug}/invites/{inviteId}":          "oauth",
+	"GET /api/v1/namespaces/{slug}/members/":                       "oauth",
+	"POST /api/v1/namespaces/{slug}/members/":                      "oauth",
+	"DELETE /api/v1/namespaces/{slug}/members/{userId}":            "oauth",
+	"PUT /api/v1/namespaces/{slug}/members/{userId}":               "oauth",
+	"POST /api/v1/namespaces/{slug}/projects/{projectKey}/migrate": "oauth",
+
+	// Projects and everything in them.
+	"GET /api/v1/projects":                                                                           "oauth",
+	"GET /api/v1/{namespace}/projects/":                                                              "oauth",
+	"POST /api/v1/{namespace}/projects/":                                                             "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/":                                              "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/":                                                 "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/":                                               "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/escalation-lists/":                                "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/escalation-lists/":                               "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/escalation-lists/mappings/{type}":              "oauth",
+	"PUT /api/v1/{namespace}/projects/{projectKey}/escalation-lists/mappings/{type}":                 "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/escalation-lists/mappings":                        "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/escalation-lists/{listId}/":                    "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/escalation-lists/{listId}/":                       "oauth",
+	"PUT /api/v1/{namespace}/projects/{projectKey}/escalation-lists/{listId}/":                       "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/invites/":                                         "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/invites/":                                        "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/invites/{inviteId}":                            "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/":                                           "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/items/":                                          "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/":                           "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/":                              "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/":                            "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/attachments/":                  "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/attachments/":                 "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/attachments/{attachmentId}": "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/attachments/{attachmentId}":    "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/attachments/{attachmentId}":  "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/comments/":                     "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/comments/":                    "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/comments/{commentId}":       "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/comments/{commentId}":        "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/description-revisions/":        "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/description-revisions/{revId}": "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/events":                        "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/relations/":                    "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/relations/":                   "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/relations/{relationId}":     "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/time-entries/":                 "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/time-entries/":                "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/time-entries/{timeEntryId}": "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/time-entries/{timeEntryId}":  "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/watch":                        "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/watchers/":                     "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/watchers/":                    "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/items/{itemNumber}/watchers/{userId}":          "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/members/":                                         "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/members/":                                        "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/members/{userId}":                              "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/members/{userId}":                               "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/milestones/":                                      "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/milestones/":                                     "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/milestones/{milestoneId}/":                     "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/milestones/{milestoneId}/":                        "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/milestones/{milestoneId}/":                      "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/milestones/{milestoneId}/stats":                   "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/queues/":                                          "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/queues/":                                         "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/queues/{queueId}/":                             "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/queues/{queueId}/":                                "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/queues/{queueId}/":                              "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/queues/{queueId}/categories/":                     "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/queues/{queueId}/categories/":                    "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/queues/{queueId}/categories/{categoryId}/":     "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/queues/{queueId}/categories/{categoryId}/":      "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/queues/{queueId}/teams/":                          "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/queues/{queueId}/teams/":                         "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/queues/{queueId}/teams/{teamId}":               "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/saved-searches/":                                  "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/saved-searches/":                                 "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/saved-searches/{searchId}/":                    "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/saved-searches/{searchId}/":                     "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/sla-targets/":                                     "oauth",
+	"PUT /api/v1/{namespace}/projects/{projectKey}/sla-targets/":                                     "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/sla-targets/{targetId}":                        "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/stats/timeline":                                   "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/teams/":                                           "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/teams/":                                          "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/":                               "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/":                                  "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/":                                "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/members/":                          "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/members/":                         "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/members/{userId}":               "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/oncall/":                        "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/oncall/":                           "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/oncall/":                         "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/oncall/":                          "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/oncall/history":                    "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/oncall/overrides/":                 "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/oncall/overrides/":                "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/oncall/overrides/{overrideId}/": "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/teams/{teamId}/oncall/overrides/{overrideId}/":  "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/type-workflows/":                                  "oauth",
+	"PUT /api/v1/{namespace}/projects/{projectKey}/type-workflows/{type}":                            "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/user-settings/":                                   "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/user-settings/{key}/":                          "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/user-settings/{key}/":                             "oauth",
+	"PUT /api/v1/{namespace}/projects/{projectKey}/user-settings/{key}/":                             "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/workflows/":                                       "oauth",
+	"POST /api/v1/{namespace}/projects/{projectKey}/workflows/":                                      "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/workflows/statuses":                               "oauth",
+	"DELETE /api/v1/{namespace}/projects/{projectKey}/workflows/{workflowId}/":                       "oauth",
+	"GET /api/v1/{namespace}/projects/{projectKey}/workflows/{workflowId}/":                          "oauth",
+	"PATCH /api/v1/{namespace}/projects/{projectKey}/workflows/{workflowId}/":                        "oauth",
+
+	// Customer portal.
+	"GET /api/v1/portal/{namespace}/projects/{projectKey}/queues":                                             "oauth",
+	"GET /api/v1/portal/{namespace}/projects/{projectKey}/tickets/":                                           "oauth",
+	"POST /api/v1/portal/{namespace}/projects/{projectKey}/tickets/":                                          "oauth",
+	"GET /api/v1/portal/{namespace}/projects/{projectKey}/tickets/{itemNumber}/":                              "oauth",
+	"PATCH /api/v1/portal/{namespace}/projects/{projectKey}/tickets/{itemNumber}/":                            "oauth",
+	"GET /api/v1/portal/{namespace}/projects/{projectKey}/tickets/{itemNumber}/attachments/":                  "oauth",
+	"POST /api/v1/portal/{namespace}/projects/{projectKey}/tickets/{itemNumber}/attachments/":                 "oauth",
+	"DELETE /api/v1/portal/{namespace}/projects/{projectKey}/tickets/{itemNumber}/attachments/{attachmentId}": "oauth",
+	"GET /api/v1/portal/{namespace}/projects/{projectKey}/tickets/{itemNumber}/attachments/{attachmentId}":    "oauth",
+	"PATCH /api/v1/portal/{namespace}/projects/{projectKey}/tickets/{itemNumber}/attachments/{attachmentId}":  "oauth",
+	"GET /api/v1/portal/{namespace}/projects/{projectKey}/tickets/{itemNumber}/comments":                      "oauth",
+	"POST /api/v1/portal/{namespace}/projects/{projectKey}/tickets/{itemNumber}/comments":                     "oauth",
+	"GET /api/v1/portal/{namespace}/projects/{projectKey}/tickets/{itemNumber}/events":                        "oauth",
 }
 
 type walkedRoute struct{ method, pattern string }
@@ -207,7 +358,7 @@ func TestEveryRouteIsClassified(t *testing.T) {
 	for _, rt := range routes {
 		key := rt.method + " " + rt.pattern
 		seen[key] = true
-		class, ok := classify(key)
+		class, ok := routeClass[key]
 		if !ok {
 			t.Errorf("route %s is not classified: add it to routeClass as public, oauth or barred", key)
 			continue
