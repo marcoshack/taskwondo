@@ -440,6 +440,19 @@ export async function revokeAllGrants(request: APIRequestContext, jwt: string): 
   }
 }
 
+/** Revokes the user's live grants for the given clients only. */
+export async function revokeGrantsFor(request: APIRequestContext, jwt: string, clientIds: string[]): Promise<void> {
+  for (const grant of await listGrants(request, jwt)) {
+    if (!clientIds.includes(grant.client_id)) continue;
+    const res = await request.delete(`${BASE_URL}/api/v1/oauth/grants/${grant.id}`, {
+      headers: { Authorization: `Bearer ${jwt}` },
+    });
+    if (res.status() !== 204 && res.status() !== 404) {
+      throw new Error(`Revoke grant failed (${res.status()}): ${await res.text()}`);
+    }
+  }
+}
+
 export const CONNECTED_APPS_PATH = '/preferences/authentication?tab=connected-apps';
 
 // ---------------------------------------------------------------------------
