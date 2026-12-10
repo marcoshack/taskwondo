@@ -28,23 +28,55 @@ var largeTools = map[string]bool{"upload_attachment": true, "download_attachment
 
 var errServerBusy = errors.New("server busy")
 
-// largeGate is the server-wide budget of large requests in flight.
+// largeGate is the server-wide budget of large requests in flight. A subject
+// (one connector token) holds at most one slot at a time: its second
+// concurrent large request waits without taking another, so one client
+// running uploads in parallel cannot keep everyone else out.
 type largeGate struct {
-	slots chan struct{}
-	wait  time.Duration
+	mu      sync.Mutex
+	size    int
+	inUse   int
+	holders map[string]bool
+	// changed is closed and replaced whenever a slot is released, waking
+	// every waiter to try again.
+	changed chan struct{}
+	wait    time.Duration
 }
 
 func newLargeGate(n int) *largeGate {
-	return &largeGate{slots: make(chan struct{}, n), wait: largeSlotWait}
+	return &largeGate{size: n, holders: map[string]bool{}, changed: make(chan struct{}), wait: largeSlotWait}
+}
+
+// tryTake takes a slot for subject if one is free and the subject holds
+// none. Otherwise it returns the channel that is closed on the next release.
+func (g *largeGate) tryTake(subject string) (bool, <-chan struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.inUse < g.size && !g.holders[subject] {
+		g.inUse++
+		g.holders[subject] = true
+		return true, nil
+	}
+	return false, g.changed
+}
+
+func (g *largeGate) give(subject string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.inUse--
+	delete(g.holders, subject)
+	close(g.changed)
+	g.changed = make(chan struct{})
 }
 
 // largeSlot is one request's claim on the gate. It is taken at most once per
 // request, by whichever comes first (the body read or the tool), and held
 // until the reply is written, so the reply's copy of a download counts too.
 type largeSlot struct {
-	gate *largeGate
-	mu   sync.Mutex
-	held bool
+	gate    *largeGate
+	subject string
+	mu      sync.Mutex
+	held    bool
 }
 
 func (s *largeSlot) acquire(ctx context.Context) error {
@@ -55,14 +87,19 @@ func (s *largeSlot) acquire(ctx context.Context) error {
 	}
 	t := time.NewTimer(s.gate.wait)
 	defer t.Stop()
-	select {
-	case s.gate.slots <- struct{}{}:
-		s.held = true
-		return nil
-	case <-t.C:
-		return errServerBusy
-	case <-ctx.Done():
-		return errServerBusy
+	for {
+		ok, changed := s.gate.tryTake(s.subject)
+		if ok {
+			s.held = true
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-t.C:
+			return errServerBusy
+		case <-ctx.Done():
+			return errServerBusy
+		}
 	}
 }
 
@@ -70,7 +107,7 @@ func (s *largeSlot) release() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.held {
-		<-s.gate.slots
+		s.gate.give(s.subject)
 		s.held = false
 	}
 }
@@ -177,4 +214,23 @@ func peekRPC(prefix []byte) (id json.RawMessage, method string) {
 		}
 	}
 	return id, method
+}
+
+// bodyReadTimeout is how long a request's body may take to arrive, counted
+// from when the handler starts.
+const bodyReadTimeout = 60 * time.Second
+
+// setBodyDeadline bounds the time the rest of r's body may take, so a body
+// trickled in cannot hold a large slot. net/http clears the connection's read
+// deadline itself when the body reaches its end (it starts its background
+// read then), so a tool call that runs past the deadline is not cut; a
+// request without a body is left alone, since that background read is
+// already running and the deadline would cancel the request.
+func setBodyDeadline(w http.ResponseWriter, r *http.Request, d time.Duration) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return
+	}
+	// A writer that is not a real connection (a test recorder) cannot bound
+	// anything; the error is ignored.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(d))
 }

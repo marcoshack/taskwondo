@@ -168,9 +168,11 @@ type remoteServer struct {
 	ipLimiter      *rateLimiter
 	subjectLimiter *rateLimiter
 	large          *largeGate
-	challenge      challenger
-	mcp            http.Handler
-	metadata       []byte
+	// bodyReadTimeout bounds how long a request's body may take to arrive.
+	bodyReadTimeout time.Duration
+	challenge       challenger
+	mcp             http.Handler
+	metadata        []byte
 }
 
 func newRemoteServer(cfg *serveConfig, log zerolog.Logger) *remoteServer {
@@ -187,15 +189,16 @@ func newRemoteServer(cfg *serveConfig, log zerolog.Logger) *remoteServer {
 		"resource_name":            "Taskwondo",
 	})
 	return &remoteServer{
-		cfg:            cfg,
-		log:            log,
-		exchanger:      newTokenExchanger(cfg.apiURL, cfg.clientSecret, log),
-		ipLimiter:      newRateLimiter(cfg.rateLimit, cfg.rateBurst),
-		subjectLimiter: newRateLimiter(cfg.rateLimit, cfg.rateBurst),
-		large:          newLargeGate(cfg.maxConcurrentLarge),
-		challenge:      challenger{metadataURL: cfg.metadataURL()},
-		mcp:            streamable,
-		metadata:       metadata,
+		cfg:             cfg,
+		log:             log,
+		exchanger:       newTokenExchanger(cfg.apiURL, cfg.clientSecret, log),
+		ipLimiter:       newRateLimiter(cfg.rateLimit, cfg.rateBurst),
+		subjectLimiter:  newRateLimiter(cfg.rateLimit, cfg.rateBurst),
+		large:           newLargeGate(cfg.maxConcurrentLarge),
+		bodyReadTimeout: bodyReadTimeout,
+		challenge:       challenger{metadataURL: cfg.metadataURL()},
+		mcp:             streamable,
+		metadata:        metadata,
 	}
 }
 
@@ -238,12 +241,12 @@ func (s *remoteServer) serveMetadata(w http.ResponseWriter, r *http.Request) {
 // bearer's shape, then the exchange that validates it, then the per-subject
 // limit, and only then MCP.
 //
-// The per-IP bucket is checked before anything else, so an IP that spent it
-// is refused before any exchange, but it is only charged for a request that
-// does not authenticate. An authenticated request is charged to its
-// subject's bucket instead: many users behind one address (an office, a
-// connector platform's egress) do not throttle each other, while a flood of
-// bad bearers from one address still runs dry.
+// Every request takes a token from its IP's bucket before anything else, so
+// an IP that spent it is refused before any exchange, and concurrent bad
+// bearers cannot overshoot it. A request that authenticates gets the token
+// back and is charged to its subject's bucket instead: many users behind one
+// address (an office, a connector platform's egress) do not throttle each
+// other, while a flood of bad bearers from one address still runs dry.
 func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 	setCORSHeaders(w)
 	if r.Method == http.MethodOptions {
@@ -252,26 +255,24 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ipKey := rateLimitKey(clientIP(r, s.cfg.trustedProxies, s.cfg.trustedProxyHops))
-	if ok, wait := s.ipLimiter.check(ipKey); !ok {
+	if ok, wait := s.ipLimiter.allow(ipKey); !ok {
 		writeRateLimited(w, retryAfterSeconds(wait))
 		return
 	}
 
 	bearer, present := bearerFromRequest(r)
 	if !present {
-		s.ipLimiter.charge(ipKey)
 		s.challenge.unauthorized(w, false)
 		return
 	}
 	if !wellShapedAccessToken(bearer) {
-		s.ipLimiter.charge(ipKey)
 		s.challenge.unauthorized(w, true)
 		return
 	}
 	if _, err := s.exchanger.token(r.Context(), bearer); err != nil {
-		// An outage is charged too: every request that did not authenticate
-		// is, so a flood of well-shaped bearers during one is still bounded.
-		s.ipLimiter.charge(ipKey)
+		// An outage keeps the token too: every request that did not
+		// authenticate does, so a flood of well-shaped bearers during one is
+		// still bounded.
 		if errors.Is(err, errSubjectRefused) {
 			s.challenge.unauthorized(w, true)
 		} else {
@@ -279,8 +280,10 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	subjectKey := hashSubject(bearer)
-	if ok, wait := s.subjectLimiter.allow(hex.EncodeToString(subjectKey[:])); !ok {
+	s.ipLimiter.refund(ipKey)
+	subjectHash := hashSubject(bearer)
+	subjectKey := hex.EncodeToString(subjectHash[:])
+	if ok, wait := s.subjectLimiter.allow(subjectKey); !ok {
 		writeRateLimited(w, retryAfterSeconds(wait))
 		return
 	}
@@ -292,8 +295,11 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A large request holds its slot until its reply is written.
-	slot := &largeSlot{gate: s.large}
+	setBodyDeadline(w, r, s.bodyReadTimeout)
+
+	// A large request holds its slot until its reply is written; a subject
+	// holds at most one.
+	slot := &largeSlot{gate: s.large, subject: subjectKey}
 	defer slot.release()
 	body, prefix, err := openBody(r.Context(), w, r, s.cfg.requestBodyLimit(), slot)
 	switch {

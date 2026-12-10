@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"fmt"
 	"math"
 	"net"
@@ -12,31 +13,37 @@ import (
 )
 
 // rateLimiter is a token bucket per key (a client IP, or a subject hash):
-// perMinute tokens a minute, holding at most burst.
+// perMinute tokens a minute, holding at most burst. It keeps at most
+// maxBuckets keys; a new key past that evicts the least recently seen one.
 type rateLimiter struct {
-	mu        sync.Mutex
-	perSecond float64
-	burst     float64
-	buckets   map[string]*rateBucket
+	mu         sync.Mutex
+	perSecond  float64
+	burst      float64
+	maxBuckets int
+	buckets    map[string]*list.Element
+	// lru orders the buckets by when they were last used, most recent first.
+	lru       *list.List
 	now       func() time.Time
 	lastSweep time.Time
 }
 
 type rateBucket struct {
+	key    string
 	tokens float64
 	last   time.Time
 }
 
-// maxRateBuckets bounds the limiter's memory; past it, idle buckets are swept
-// on every call.
+// maxRateBuckets bounds each limiter's memory.
 const maxRateBuckets = 100_000
 
 func newRateLimiter(perMinute, burst int) *rateLimiter {
 	return &rateLimiter{
-		perSecond: float64(perMinute) / 60,
-		burst:     float64(burst),
-		buckets:   map[string]*rateBucket{},
-		now:       time.Now,
+		perSecond:  float64(perMinute) / 60,
+		burst:      float64(burst),
+		maxBuckets: maxRateBuckets,
+		buckets:    map[string]*list.Element{},
+		lru:        list.New(),
+		now:        time.Now,
 	}
 }
 
@@ -53,39 +60,35 @@ func (l *rateLimiter) allow(key string) (bool, time.Duration) {
 	return false, l.waitLocked(b)
 }
 
-// check says whether key's bucket holds a token, without taking it.
-func (l *rateLimiter) check(key string) (bool, time.Duration) {
+// refund gives back a token that allow took, for a request that turned out
+// not to be one the bucket pays for. Taking up front and refunding after,
+// rather than checking first and charging later, means concurrent requests
+// can never spend more than the bucket holds.
+func (l *rateLimiter) refund(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	b := l.bucketLocked(key)
-	if b.tokens >= 1 {
-		return true, 0
-	}
-	return false, l.waitLocked(b)
-}
-
-// charge takes one token from key's bucket if it has one. It is for a request
-// that check let through and that turned out to be one the bucket pays for.
-func (l *rateLimiter) charge(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if b := l.bucketLocked(key); b.tokens >= 1 {
-		b.tokens--
-	} else {
-		b.tokens = 0
-	}
+	b.tokens = math.Min(l.burst, b.tokens+1)
 }
 
 // bucketLocked returns key's bucket refilled to now, creating a full one.
 func (l *rateLimiter) bucketLocked(key string) *rateBucket {
 	now := l.now()
-	if now.Sub(l.lastSweep) > time.Minute || len(l.buckets) >= maxRateBuckets {
+	if now.Sub(l.lastSweep) > time.Minute {
 		l.sweep(now)
 	}
-	b, ok := l.buckets[key]
-	if !ok {
-		b = &rateBucket{tokens: l.burst, last: now}
-		l.buckets[key] = b
+	var b *rateBucket
+	if e, ok := l.buckets[key]; ok {
+		l.lru.MoveToFront(e)
+		b = e.Value.(*rateBucket)
+	} else {
+		for len(l.buckets) >= l.maxBuckets {
+			oldest := l.lru.Back()
+			l.lru.Remove(oldest)
+			delete(l.buckets, oldest.Value.(*rateBucket).key)
+		}
+		b = &rateBucket{key: key, tokens: l.burst, last: now}
+		l.buckets[key] = l.lru.PushFront(b)
 	}
 	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
 		b.tokens = math.Min(l.burst, b.tokens+elapsed*l.perSecond)
@@ -99,10 +102,13 @@ func (l *rateLimiter) waitLocked(b *rateBucket) time.Duration {
 }
 
 // sweep drops the buckets that have refilled completely; they hold no state.
+// It runs at most once a minute.
 func (l *rateLimiter) sweep(now time.Time) {
 	l.lastSweep = now
-	for k, b := range l.buckets {
+	for k, e := range l.buckets {
+		b := e.Value.(*rateBucket)
 		if b.tokens+now.Sub(b.last).Seconds()*l.perSecond >= l.burst {
+			l.lru.Remove(e)
 			delete(l.buckets, k)
 		}
 	}

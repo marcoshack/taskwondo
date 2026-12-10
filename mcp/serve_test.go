@@ -1428,18 +1428,104 @@ func TestRateLimiterRefillsAndSweeps(t *testing.T) {
 		t.Fatal("idle bucket not swept")
 	}
 
-	// check never takes a token; charge does, and never below zero.
+	// refund gives a taken token back, never past the burst.
 	c := newRateLimiter(60, 1)
 	c.now = func() time.Time { return now }
 	for i := 0; i < 3; i++ {
-		if ok, _ := c.check("k"); !ok {
-			t.Fatal("check spent a token")
+		if ok, _ := c.allow("k"); !ok {
+			t.Fatalf("allow %d after a refund refused", i)
+		}
+		c.refund("k")
+	}
+	c.refund("k")
+	if ok, _ := c.allow("k"); !ok {
+		t.Fatal("first allow refused")
+	}
+	if ok, wait := c.allow("k"); ok || retryAfterSeconds(wait) != "1" {
+		t.Fatalf("refund went past the burst: %v %v", ok, wait)
+	}
+}
+
+// The limiter holds at most maxBuckets keys; a new key evicts the least
+// recently seen one rather than sweeping, so a drained bucket in use stays.
+func TestRateLimiterIsBounded(t *testing.T) {
+	l := newRateLimiter(60, 1)
+	l.maxBuckets = 3
+	now := time.Unix(0, 0)
+	l.now = func() time.Time { return now }
+	l.lastSweep = now
+	for _, k := range []string{"a", "b", "c"} {
+		l.allow(k) // each bucket is now empty, so no sweep could drop it
+	}
+	l.allow("a") // a is now the most recently seen
+	l.allow("d") // evicts b
+	if len(l.buckets) != 3 || l.lru.Len() != 3 {
+		t.Fatalf("buckets = %d, lru = %d", len(l.buckets), l.lru.Len())
+	}
+	if _, ok := l.buckets["b"]; ok {
+		t.Fatal("the least recently seen bucket was not evicted")
+	}
+	for _, k := range []string{"a", "c", "d"} {
+		if _, ok := l.buckets[k]; !ok {
+			t.Fatalf("bucket %q evicted", k)
 		}
 	}
-	c.charge("k")
-	c.charge("k")
-	if ok, wait := c.check("k"); ok || retryAfterSeconds(wait) != "1" {
-		t.Fatalf("after charge: %v %v", ok, wait)
+	// a kept its state: still empty.
+	if ok, _ := l.allow("a"); ok {
+		t.Fatal("a recently seen bucket lost its state")
+	}
+	for i := 0; i < 1000; i++ {
+		l.allow(fmt.Sprintf("k%d", i))
+	}
+	if len(l.buckets) != 3 || l.lru.Len() != 3 {
+		t.Fatalf("after a flood of keys: buckets = %d, lru = %d", len(l.buckets), l.lru.Len())
+	}
+}
+
+// Concurrent bad bearers from one IP each reserve a token before their
+// exchange, so they cannot spend more than the bucket holds.
+func TestConcurrentBadBearersCannotOvershootTheIPBucket(t *testing.T) {
+	const burst, n = 5, 20
+	h := newRemoteHarness(t, func(c *serveConfig) { c.rateLimit = 1; c.rateBurst = burst })
+	h.api.mu.Lock()
+	h.api.exchangeFn = func(w http.ResponseWriter, _ *http.Request) bool {
+		time.Sleep(200 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_request","error_description":"subject_token invalid"}`)
+		return true
+	}
+	h.api.mu.Unlock()
+
+	var wg sync.WaitGroup
+	codes := make([]int, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			req, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/mcp", bytes.NewReader(initializeBody()))
+			req.Header.Set("Authorization", "Bearer "+subjectToken(fmt.Sprintf("bad-%d", i)))
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return
+			}
+			resp.Body.Close()
+			codes[i] = resp.StatusCode
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	counts := map[int]int{}
+	for _, c := range codes {
+		counts[c]++
+	}
+	if counts[http.StatusUnauthorized] != burst || counts[http.StatusTooManyRequests] != n-burst {
+		t.Fatalf("status counts = %v, want %d x 401 and %d x 429", counts, burst, n-burst)
+	}
+	if got := h.api.exchangeCount(); got != burst {
+		t.Fatalf("exchanges = %d, want %d", got, burst)
 	}
 }
 
