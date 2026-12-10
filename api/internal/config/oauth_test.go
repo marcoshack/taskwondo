@@ -189,3 +189,51 @@ func TestParseTrustedProxyHops(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadOAuthServerSwitch(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"": true, "true": true, "TRUE": true, "1": true, "yes": true, " On ": true,
+		"false": false, "False": false, "0": false, "no": false, "NO": false, "off": false, " OFF ": false,
+	} {
+		c := loadOAuth("https://t.example.com", envFrom(map[string]string{"OAUTH_SERVER_ENABLED": raw}))
+		if c.Enabled != want || len(c.Problems()) != 0 {
+			t.Fatalf("%q: enabled=%v problems=%v", raw, c.Enabled, c.Problems())
+		}
+		logs := logsOf(c)
+		if want && !strings.Contains(logs, `"enabled":true`) || !want && !strings.Contains(logs, `"enabled":false`) {
+			t.Fatalf("%q: resolved value not logged: %s", raw, logs)
+		}
+	}
+	for _, raw := range []string{"disabled", "nope", "2", "enable"} {
+		c := loadOAuth("https://t.example.com", envFrom(map[string]string{"OAUTH_SERVER_ENABLED": raw}))
+		logs := logsOf(c)
+		if !c.Enabled || !strings.Contains(logs, `"level":"error"`) || !strings.Contains(logs, "OAUTH_SERVER_ENABLED") ||
+			!strings.Contains(logs, `"enabled":true`) {
+			t.Fatalf("%q: %+v %s", raw, c, logs)
+		}
+	}
+}
+
+// The MCP resource must be neither the API resource nor the issuer: a
+// connector token would then be accepted where it must not be.
+func TestLoadOAuthMCPResourceMustDifferFromAPI(t *testing.T) {
+	for _, res := range []string{
+		"https://t.example.com/api", "https://T.example.com:443/api/", "https://t.example.com", "https://t.example.com/",
+	} {
+		c := loadOAuth("https://t.example.com", envFrom(map[string]string{
+			"OAUTH_MCP_CLIENT_SECRET": goodSecret, "OAUTH_MCP_RESOURCE_URL": res,
+		}))
+		logs := logsOf(c)
+		if c.RemoteMCPEnabled() || !c.Enabled || !strings.Contains(logs, `"level":"error"`) ||
+			!strings.Contains(logs, "OAUTH_MCP_RESOURCE_URL names the API resource") || !strings.Contains(logs, "oauth: remote mcp off") {
+			t.Fatalf("%q: %+v %s", res, c, logs)
+		}
+	}
+	// A distinct resource, even on another host, is fine.
+	c := loadOAuth("https://t.example.com", envFrom(map[string]string{
+		"OAUTH_MCP_CLIENT_SECRET": goodSecret, "OAUTH_MCP_RESOURCE_URL": "https://mcp.t.example.com/api",
+	}))
+	if !c.RemoteMCPEnabled() || c.MCPResource != "https://mcp.t.example.com/api" {
+		t.Fatalf("distinct resource: %+v", c)
+	}
+}

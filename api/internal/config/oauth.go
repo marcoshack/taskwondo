@@ -97,7 +97,7 @@ func validClientSecret(s string) bool {
 
 func loadOAuth(baseURL string, getenv func(string) string) OAuthConfig {
 	c := OAuthConfig{
-		Enabled:              !strings.EqualFold(strings.TrimSpace(getenv("OAUTH_SERVER_ENABLED")), "false") && strings.TrimSpace(getenv("OAUTH_SERVER_ENABLED")) != "0",
+		Enabled:              true,
 		RateLimit:            positiveInt(getenv, "OAUTH_RATE_LIMIT", DefaultOAuthRateLimit),
 		RateBurst:            positiveInt(getenv, "OAUTH_RATE_BURST", DefaultOAuthRateBurst),
 		RegisterRateLimit:    positiveInt(getenv, "OAUTH_REGISTER_RATE_LIMIT", DefaultOAuthRegisterRateLimit),
@@ -107,6 +107,11 @@ func loadOAuth(baseURL string, getenv func(string) string) OAuthConfig {
 		ExchangeRateBurst:    positiveInt(getenv, "OAUTH_EXCHANGE_RATE_BURST", DefaultOAuthExchangeRateBurst),
 		ExchangeFailureLimit: positiveInt(getenv, "OAUTH_EXCHANGE_FAILURE_LIMIT", DefaultOAuthExchangeFailureRate),
 		ExchangeFailureBurst: positiveInt(getenv, "OAUTH_EXCHANGE_FAILURE_BURST", DefaultOAuthExchangeFailureBurst),
+	}
+	if on, ok := parseSwitch(getenv("OAUTH_SERVER_ENABLED")); ok {
+		c.Enabled = on
+	} else {
+		c.problems = append(c.problems, "OAUTH_SERVER_ENABLED is not one of true/false, 1/0, yes/no, on/off; the OAuth authorization server stays on")
 	}
 
 	issuer, err := oauthurl.Canonicalize(baseURL)
@@ -143,11 +148,16 @@ func loadOAuth(baseURL string, getenv func(string) string) OAuthConfig {
 		raw := strings.TrimSpace(getenv("OAUTH_MCP_RESOURCE_URL"))
 		if raw == "" {
 			c.MCPResource = c.Issuer + "/mcp"
-		} else if res, err := oauthurl.Canonicalize(raw); err == nil {
-			c.MCPResource = res
-		} else {
+		} else if res, err := oauthurl.Canonicalize(raw); err != nil {
 			c.problems = append(c.problems, "OAUTH_MCP_RESOURCE_URL is not a valid absolute http(s) URL; remote MCP is off")
 			c.ClientSecrets = nil
+		} else if res == c.Issuer || res == c.Issuer+"/api" {
+			// A connector token for the MCP resource must never be a token
+			// the API (or anything at the issuer itself) accepts.
+			c.problems = append(c.problems, "OAUTH_MCP_RESOURCE_URL names the API resource or the issuer itself; it must be a separate resource such as BASE_URL/mcp; remote MCP is off")
+			c.ClientSecrets = nil
+		} else {
+			c.MCPResource = res
 		}
 	}
 	return c
@@ -161,18 +171,31 @@ func (c *OAuthConfig) LogStartup(logger zerolog.Logger) {
 		logger.Error().Msg("oauth: " + p)
 	}
 	if c.Enabled {
-		logger.Info().Str("issuer", c.Issuer).Msg("oauth: authorization server on")
+		logger.Info().Bool("enabled", true).Str("issuer", c.Issuer).Msg("oauth: authorization server on")
 		if c.insecureIssuer {
 			logger.Warn().Str("issuer", c.Issuer).Msg("oauth: issuer is not https")
 		}
 	} else {
-		logger.Info().Msg("oauth: authorization server off")
+		logger.Info().Bool("enabled", false).Msg("oauth: authorization server off")
 	}
 	if c.RemoteMCPEnabled() {
 		logger.Info().Str("resource", c.MCPResource).Int("secrets", len(c.ClientSecrets)).Msg("oauth: remote mcp on")
 	} else {
 		logger.Info().Msg("oauth: remote mcp off")
 	}
+}
+
+// parseSwitch reads an on/off variable: empty is on (the default), and
+// true/1/yes/on and false/0/no/off in any case. ok is false for anything
+// else.
+func parseSwitch(raw string) (on, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "true", "1", "yes", "on":
+		return true, true
+	case "false", "0", "no", "off":
+		return false, true
+	}
+	return true, false
 }
 
 // ParseTrustedProxyHops parses TRUSTED_PROXY_HOPS: empty means 1, otherwise
