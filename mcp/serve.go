@@ -32,11 +32,16 @@ type serveConfig struct {
 	rateLimit          int
 	rateBurst          int
 	trustedProxies     []netip.Prefix
+	trustedProxyHops   int
 	maxAttachmentBytes int64
 }
 
 // stdioOnlyVariables configure the local server and are ignored in serve mode.
 var stdioOnlyVariables = []string{"TASKWONDO_URL", "TASKWONDO_API_KEY", "TASKWONDO_NAMESPACE", "TASKWONDO_CONFIG_DIR"}
+
+// defaultTrustedProxies is loopback plus Docker's private range, where the
+// bundled nginx is.
+const defaultTrustedProxies = "127.0.0.0/8,::1/128,172.16.0.0/12"
 
 var clientSecretShape = regexp.MustCompile(`^[A-Za-z0-9_-]{32,}$`)
 
@@ -105,10 +110,13 @@ func loadServeConfig(getenv func(string) string) (*serveConfig, []string, error)
 
 	proxies := getenv("TASKWONDO_MCP_TRUSTED_PROXIES")
 	if strings.TrimSpace(proxies) == "" {
-		proxies = "172.16.0.0/12"
+		proxies = defaultTrustedProxies
 	}
 	if cfg.trustedProxies, err = parseTrustedProxies(proxies); err != nil {
 		return nil, warnings, fmt.Errorf("TASKWONDO_MCP_TRUSTED_PROXIES: %w", err)
+	}
+	if cfg.trustedProxyHops, err = positiveIntEnv(getenv, "TASKWONDO_MCP_TRUSTED_PROXY_HOPS", 1); err != nil {
+		return nil, warnings, err
 	}
 
 	maxBytes, err := positiveIntEnv(getenv, "TASKWONDO_MCP_MAX_ATTACHMENT_BYTES", int(defaultMaxAttachmentBytes))
@@ -223,7 +231,7 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := clientIP(r, s.cfg.trustedProxies)
+	ip := clientIP(r, s.cfg.trustedProxies, s.cfg.trustedProxyHops)
 	if ok, wait := s.limiter.allow(rateLimitKey(ip)); !ok {
 		writeRateLimited(w, retryAfterSeconds(wait))
 		return

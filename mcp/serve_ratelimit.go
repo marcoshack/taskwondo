@@ -130,12 +130,19 @@ func parseForwardedAddr(s string) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// clientIP is the address the request came from. The peer is the client
-// unless it is a trusted proxy; then X-Forwarded-For is walked right to left to
-// the first entry that is not a trusted proxy. When every entry is trusted the
-// leftmost is used; an unparseable entry stops the walk at the last good one.
-// X-Real-IP counts only from a trusted peer that sent no X-Forwarded-For.
-func clientIP(r *http.Request, trusted []netip.Prefix) netip.Addr {
+// clientIP is the address the request came from, counting proxies by hops
+// rather than by address: a client on a private network is itself in a
+// trusted range, so "skip every trusted entry" would let it name any address
+// in X-Forwarded-For.
+//
+//   - A peer outside the trusted ranges is the client; headers are ignored.
+//   - From a trusted peer, X-Forwarded-For is split on commas and the entry
+//     hops positions from the right is the client (hops=1: the rightmost, the
+//     address the nearest proxy saw). With fewer entries the leftmost is
+//     used; an unparseable chosen entry falls back to the peer.
+//   - From a trusted peer without X-Forwarded-For, X-Real-IP if it parses,
+//     else the peer.
+func clientIP(r *http.Request, trusted []netip.Prefix, hops int) netip.Addr {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -144,13 +151,14 @@ func clientIP(r *http.Request, trusted []netip.Prefix) netip.Addr {
 	if !ok || !isTrusted(peer, trusted) {
 		return peer
 	}
+	if hops < 1 {
+		hops = 1
+	}
 
 	var entries []string
 	for _, v := range r.Header.Values("X-Forwarded-For") {
 		for _, e := range strings.Split(v, ",") {
-			if e = strings.TrimSpace(e); e != "" {
-				entries = append(entries, e)
-			}
+			entries = append(entries, strings.TrimSpace(e))
 		}
 	}
 	if len(entries) == 0 {
@@ -159,18 +167,14 @@ func clientIP(r *http.Request, trusted []netip.Prefix) netip.Addr {
 		}
 		return peer
 	}
-	last := peer
-	for i := len(entries) - 1; i >= 0; i-- {
-		a, ok := parseForwardedAddr(entries[i])
-		if !ok {
-			return last
-		}
-		if !isTrusted(a, trusted) {
-			return a
-		}
-		last = a
+	i := len(entries) - hops
+	if i < 0 {
+		i = 0
 	}
-	return last
+	if a, ok := parseForwardedAddr(entries[i]); ok {
+		return a
+	}
+	return peer
 }
 
 // rateLimitKey groups an IPv6 client by its /64, which one subscriber
