@@ -3,7 +3,7 @@ type: Design Decision
 title: OAuth authorization server
 description: An OAuth 2.1 authorization server in the Taskwondo API — authorization code + PKCE for pre-registered first-party public clients, rotating refresh tokens grouped into per-device sessions revocable under Connected apps, and every token bound to one resource from day one — with the MCP server (stdio and the Claude Desktop bundle) as its first client, replacing the permanent twk_ key minted on every browser login, while every twk_ key, the legacy CLI consent page and every released MCP build keep working.
 tags: [auth, oauth, mcp, api-keys, clients, security]
-status: draft
+status: implemented
 sources:
   - id: rfc6749
     resource: https://www.rfc-editor.org/rfc/rfc6749

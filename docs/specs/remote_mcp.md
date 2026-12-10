@@ -3,7 +3,7 @@ type: Design Decision
 title: Remote MCP server
 description: taskwondo-mcp serve — an opt-in MCP Streamable HTTP endpoint at /mcp so hosted clients (Claude.ai, ChatGPT and other MCP connectors) can use Taskwondo with nothing installed locally. It is an OAuth 2.1 resource server for its own MCP resource, and toward the API a confidential client that trades every connector token for a short-lived API token by RFC 8693 token exchange from its first release, never forwarding the connector's token. Covers the authorization-server additions it needs (dynamic client registration, the MCP resource, client_secret_basic, the exchange grant and its budgets), the 401/503 contract, the remote tool surface, deployment and operation.
 tags: [mcp, oauth, remote, connectors, deployment, nginx, security]
-status: draft
+status: implemented
 depends_on:
   - oauth.md
 sources:
