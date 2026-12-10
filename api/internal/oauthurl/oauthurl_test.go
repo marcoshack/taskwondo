@@ -8,14 +8,14 @@ import (
 
 func TestCanonicalize(t *testing.T) {
 	ok := map[string]string{
-		"https://Taskwondo.Example.com/":       "https://taskwondo.example.com",
-		"HTTPS://taskwondo.example.com:443":    "https://taskwondo.example.com",
-		"http://web:80":                        "http://web",
-		"http://web/mcp":                       "http://web/mcp",
-		"http://localhost:5173/":               "http://localhost:5173",
+		"https://Taskwondo.Example.com/":        "https://taskwondo.example.com",
+		"HTTPS://taskwondo.example.com:443":     "https://taskwondo.example.com",
+		"http://web:80":                         "http://web",
+		"http://web/mcp":                        "http://web/mcp",
+		"http://localhost:5173/":                "http://localhost:5173",
 		"https://taskwondo.example.com:8443/a/": "https://taskwondo.example.com:8443/a",
-		"http://[::1]:80/api":                  "http://[::1]/api",
-		"  https://x.example.com  ":            "https://x.example.com",
+		"http://[::1]:80/api":                   "http://[::1]/api",
+		"  https://x.example.com  ":             "https://x.example.com",
 	}
 	for in, want := range ok {
 		got, err := Canonicalize(in)

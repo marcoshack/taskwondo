@@ -100,15 +100,15 @@ func TestOAuthRegisterRedirectRules(t *testing.T) {
 	e := newOAuthEnv(t, withRemoteMCP())
 	bad := [][]string{
 		{},
-		{"http://connector.example.com/cb"},              // plain http, not loopback
-		{"https://connector.example.com/cb#frag"},        // fragment
-		{"https://user@connector.example.com/cb"},        // userinfo
-		{"/relative"},                                     // not absolute
-		{"https://xn--80ak6aa92e.com/cb", "ftp://x/cb"},   // one bad among good
-		{"https://сonnector.example.com/cb"},             // Cyrillic homograph
-		{"https://connector.example.com​/cb"},       // zero-width
-		{"https://Connector.example.com/cb"},             // not lowercase
-		{"https://connector.example.com./cb"},            // trailing dot
+		{"http://connector.example.com/cb"}, // plain http, not loopback
+		{"https://connector.example.com/cb#frag"}, // fragment
+		{"https://user@connector.example.com/cb"}, // userinfo
+		{"/relative"}, // not absolute
+		{"https://xn--80ak6aa92e.com/cb", "ftp://x/cb"}, // one bad among good
+		{"https://сonnector.example.com/cb"},            // Cyrillic homograph
+		{"https://connector.example.com​/cb"},           // zero-width
+		{"https://Connector.example.com/cb"},            // not lowercase
+		{"https://connector.example.com./cb"},           // trailing dot
 		{"https://connector.example.com/" + strings.Repeat("a", 2048)},
 		{"https://a.example/1", "https://a.example/2", "https://a.example/3", "https://a.example/4", "https://a.example/5",
 			"https://a.example/6", "https://a.example/7", "https://a.example/8", "https://a.example/9", "https://a.example/10", "https://a.example/11"},
@@ -145,8 +145,8 @@ func TestOAuthRegisterNames(t *testing.T) {
 		"taskwondo-mcp":             "MCP client",
 		"Taskwondo MCP":             "MCP client",
 		"Official TASKWONDO helper": "MCP client",
-		"Task​wondo":           "MCP client", // zero-width stripped first
-		"Task‮wondo":           "MCP client", // bidi override stripped first
+		"Task​wondo":                "MCP client", // zero-width stripped first
+		"Task‮wondo":                "MCP client", // bidi override stripped first
 		"my acme tasks bot":         "MCP client", // instance brand
 		"  ChatGPT  ":               "ChatGPT",
 		"Cla\u0007ude":              "Claude",
@@ -303,7 +303,7 @@ func TestOAuthSecretRotationWindow(t *testing.T) {
 		}
 	}
 	single := newOAuthEnv(t, withRemoteMCP(testRemoteSecret2))
-	if single.svc.VerifiesBasic("Basic "+base64.StdEncoding.EncodeToString([]byte(model.OAuthClientMCPRemote+":"+testRemoteSecret))) {
+	if single.svc.VerifiesBasic("Basic " + base64.StdEncoding.EncodeToString([]byte(model.OAuthClientMCPRemote+":"+testRemoteSecret))) {
 		t.Fatal("retired secret still verifies")
 	}
 }
@@ -360,8 +360,8 @@ func TestOAuthExchangeRefusals(t *testing.T) {
 	expectSubjectInvalid(t, "exchanged token", e.exchange(child.Access))
 
 	for name, extra := range map[string][]string{
-		"resource":  {"resource", testOAuthIssuer + "/mcp"},
-		"audience":  {"audience", "https://elsewhere.example.com"},
+		"resource": {"resource", testOAuthIssuer + "/mcp"},
+		"audience": {"audience", "https://elsewhere.example.com"},
 	} {
 		if c, _ := oauthError(t, e.exchange(conn.Access, extra...)); c != "invalid_target" {
 			t.Fatalf("%s: %s", name, c)

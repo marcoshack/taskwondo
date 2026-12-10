@@ -465,9 +465,9 @@ func TestOAuthAuthorizeStep1NeverRedirects(t *testing.T) {
 	e := newOAuthEnv(t)
 	_, challenge := newPKCE()
 	cases := []struct {
-		name     string
-		mutate   func(authzParams) string // returns raw query override when non-empty
-		key      string
+		name   string
+		mutate func(authzParams) string // returns raw query override when non-empty
+		key    string
 	}{
 		{"unknown client", func(p authzParams) string { p["client_id"] = "nope"; return "" }, "oauth_invalid_client"},
 		{"missing client", func(p authzParams) string { delete(p, "client_id"); return "" }, "oauth_invalid_client"},
