@@ -23,6 +23,7 @@ import {
   isCustomerProject,
   isSystemAdmin,
   preferencesNavItems,
+  preferencesTabNavItems,
   projectNavItems,
   systemSettingsNavItems,
   userNavItems,
@@ -124,6 +125,7 @@ export function buildNavigationCatalog(input: NavigationCatalogInput): Navigatio
   }
 
   entries.push(...fromSidebar('preferences', preferencesNavItems(t)))
+  entries.push(...fromSidebar('preferences', preferencesTabNavItems(t)))
 
   // System Settings — system admins only.
   if (isSystemAdmin(user)) {

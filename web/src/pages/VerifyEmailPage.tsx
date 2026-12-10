@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/Input'
 import { PoweredByFooter } from '@/components/PoweredByFooter'
 import * as authApi from '@/api/auth'
 import { getLocalizedError } from '@/utils/apiError'
+import { takePendingNext } from '@/utils/safeNext'
 
 export function VerifyEmailPage() {
   const { t } = useTranslation()
@@ -47,7 +48,11 @@ export function VerifyEmailPage() {
     setLoading(true)
     try {
       const result = await authApi.verifyEmail(token, password)
-      if (result.project_key) {
+      // A sign-in that began elsewhere (an app's consent page) resumes first.
+      const pendingNext = takePendingNext(localStorage)
+      if (pendingNext) {
+        setRedirectTo(pendingNext)
+      } else if (result.project_key) {
         setRedirectTo(`/d/projects/${result.project_key}`)
       }
       localStorage.removeItem('taskwondo_pending_invite')

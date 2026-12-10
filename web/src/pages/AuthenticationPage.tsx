@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useTranslation, Trans } from 'react-i18next'
 import { Link2, Unlink, Check } from 'lucide-react'
 import { Tabs } from '@/components/ui/Tabs'
@@ -16,6 +16,9 @@ import * as authApi from '@/api/auth'
 import type { ConnectedAccount } from '@/api/auth'
 import { getLocalizedError } from '@/utils/apiError'
 import { APIKeysPage } from './APIKeysPage'
+import { ConnectedAppsTab } from './ConnectedAppsTab'
+import { AUTHENTICATION_TABS, AUTHENTICATION_TAB_PARAM } from '@/utils/sidebarNav'
+import type { AuthenticationTab } from '@/utils/sidebarNav'
 
 const PROVIDER_ICONS: Record<string, React.ReactNode> = {
   google: (
@@ -280,11 +283,30 @@ function ConnectedAccountsTab() {
 
 export function AuthenticationPage() {
   const { t } = useTranslation()
-  const [activeTab, setActiveTab] = useState('password')
+  // The active tab lives in the URL (`?tab=connected-apps`) so a tab can be
+  // linked to, and reached from the command palette.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const requested = searchParams.get(AUTHENTICATION_TAB_PARAM)
+  const activeTab: AuthenticationTab = (AUTHENTICATION_TABS as readonly string[]).includes(requested ?? '')
+    ? (requested as AuthenticationTab)
+    : 'password'
 
-  const tabs = [
+  const setActiveTab = (key: string) => {
+    setSearchParams(
+      (prev) => {
+        const nextParams = new URLSearchParams(prev)
+        if (key === 'password') nextParams.delete(AUTHENTICATION_TAB_PARAM)
+        else nextParams.set(AUTHENTICATION_TAB_PARAM, key)
+        return nextParams
+      },
+      { replace: true },
+    )
+  }
+
+  const tabs: { key: AuthenticationTab; label: string }[] = [
     { key: 'password', label: t('preferences.authentication.tabs.password') },
     { key: 'connected-accounts', label: t('preferences.authentication.tabs.connectedAccounts') },
+    { key: 'connected-apps', label: t('preferences.authentication.tabs.connectedApps') },
     { key: 'api-keys', label: t('preferences.authentication.tabs.apiKeys') },
   ]
 
@@ -303,8 +325,12 @@ export function AuthenticationPage() {
 
       {activeTab === 'password' && <PasswordTab />}
       {activeTab === 'connected-accounts' && <ConnectedAccountsTab />}
+      {activeTab === 'connected-apps' && <ConnectedAppsTab />}
       {activeTab === 'api-keys' && (
         <div className="mt-6">
+          <p className="text-sm text-gray-500 dark:text-gray-400 mb-6">
+            {t('preferences.authentication.apiKeys.oauthHint')}
+          </p>
           <APIKeysPage />
         </div>
       )}

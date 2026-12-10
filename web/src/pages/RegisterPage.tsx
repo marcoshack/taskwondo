@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { Link, Navigate } from 'react-router-dom'
+import { Link, Navigate, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useAuth } from '@/contexts/AuthContext'
 import { useBrand } from '@/contexts/BrandContext'
@@ -10,11 +10,14 @@ import { PoweredByFooter } from '@/components/PoweredByFooter'
 import * as authApi from '@/api/auth'
 import { getLocalizedError } from '@/utils/apiError'
 import { usePublicSettings } from '@/hooks/useSystemSettings'
+import { rememberPendingNext, safeNextPath, withNext } from '@/utils/safeNext'
 
 export function RegisterPage() {
   const { t } = useTranslation()
   const { brandName } = useBrand()
   const { user } = useAuth()
+  const [searchParams] = useSearchParams()
+  const next = safeNextPath(searchParams.get('next'))
   const { data: publicSettings } = usePublicSettings()
   const [displayName, setDisplayName] = useState('')
   const [email, setEmail] = useState('')
@@ -26,11 +29,11 @@ export function RegisterPage() {
   const registrationEnabled = publicSettings?.auth_email_registration_enabled === true
 
   if (user) {
-    return <Navigate to="/d/projects" replace />
+    return <Navigate to={next ?? '/d/projects'} replace />
   }
 
   if (publicSettings && !registrationEnabled) {
-    return <Navigate to="/login" replace />
+    return <Navigate to={withNext('/login', next)} replace />
   }
 
   const handleSubmit = async (e: FormEvent) => {
@@ -40,6 +43,9 @@ export function RegisterPage() {
     try {
       const pendingInvite = localStorage.getItem('taskwondo_pending_invite') || undefined
       await authApi.register(email, displayName, pendingInvite)
+      // The verification link opens in a new tab; VerifyEmailPage picks the
+      // destination up from there.
+      rememberPendingNext(localStorage, next)
       setSuccess(true)
     } catch (err) {
       setError(getLocalizedError(err, t, 'register.error'))
@@ -60,7 +66,7 @@ export function RegisterPage() {
               {t('register.checkEmailDescription', { email })}
             </p>
             <Link
-              to="/login"
+              to={withNext('/login', next)}
               className="text-sm text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
             >
               {t('register.backToLogin')}
@@ -105,7 +111,7 @@ export function RegisterPage() {
           <p className="mt-4 text-center text-sm text-gray-600 dark:text-gray-400">
             {t('register.haveAccount')}{' '}
             <Link
-              to="/login"
+              to={withNext('/login', next)}
               className="text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
             >
               {t('register.signIn')}

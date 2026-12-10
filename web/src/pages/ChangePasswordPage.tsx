@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { Navigate, useNavigate } from 'react-router-dom'
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useAuth } from '@/contexts/AuthContext'
 import { Button } from '@/components/ui/Button'
@@ -9,12 +9,17 @@ import * as authApi from '@/api/auth'
 import { getLocalizedError } from '@/utils/apiError'
 import { useBrand } from '@/contexts/BrandContext'
 import { PoweredByFooter } from '@/components/PoweredByFooter'
+import { safeNextPath, withNext } from '@/utils/safeNext'
 
 export function ChangePasswordPage() {
   const { t } = useTranslation()
   const { brandName } = useBrand()
   const { user, forcePasswordChange, clearForcePasswordChange } = useAuth()
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  // Where the user was going before the forced change (e.g. an app's consent
+  // page). Only a same-origin path is honoured.
+  const next = safeNextPath(searchParams.get('next'))
   const [oldPassword, setOldPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
@@ -22,11 +27,11 @@ export function ChangePasswordPage() {
   const [loading, setLoading] = useState(false)
 
   if (!user) {
-    return <Navigate to="/login" replace />
+    return <Navigate to={withNext('/login', next)} replace />
   }
 
   if (!forcePasswordChange) {
-    return <Navigate to="/d/projects" replace />
+    return <Navigate to={next ?? '/d/projects'} replace />
   }
 
   const handleSubmit = async (e: FormEvent) => {
@@ -47,7 +52,7 @@ export function ChangePasswordPage() {
     try {
       const { token } = await authApi.changePassword(oldPassword, newPassword)
       clearForcePasswordChange(token)
-      navigate('/d/projects', { replace: true })
+      navigate(next ?? '/d/projects', { replace: true })
     } catch (err) {
       setError(getLocalizedError(err, t, 'changePassword.error'))
     } finally {

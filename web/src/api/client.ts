@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { withNext } from '@/utils/safeNext'
 
 const TOKEN_KEY = 'taskwondo_token'
 
@@ -49,12 +50,25 @@ api.interceptors.response.use(
       const isAuthEndpoint = url.startsWith('/auth/login') || url.startsWith('/auth/discord')
       if (!isAuthEndpoint) {
         localStorage.removeItem(TOKEN_KEY)
-        window.location.href = '/login'
+        window.location.href = loginRedirect()
       }
     }
     return Promise.reject(error)
   },
 )
+
+/**
+ * The sign-in page, remembering where the user was, so that an expired session
+ * on a page reached from outside (an app's consent page, a shared link) comes
+ * back to it after signing in again.
+ */
+function loginRedirect(): string {
+  const { pathname, search } = window.location
+  if (pathname === '/' || /^\/(login|register|verify-email|forgot-password|reset-password|change-password)(\/|$)/.test(pathname)) {
+    return '/login'
+  }
+  return withNext('/login', pathname + search)
+}
 
 export function setToken(token: string) {
   localStorage.setItem(TOKEN_KEY, token)

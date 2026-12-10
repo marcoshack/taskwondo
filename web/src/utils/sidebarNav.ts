@@ -32,6 +32,7 @@ import {
   Key,
   Plug,
   ToggleRight,
+  AppWindow,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 
@@ -118,6 +119,35 @@ export function preferencesNavItems(t: Translate): SidebarNavItem[] {
     { to: `${base}/appearance`, label: t('preferences.sidebar.appearance'), icon: Palette, end: false },
     { to: `${base}/notifications`, label: t('preferences.sidebar.notifications'), icon: Bell, end: false },
     { to: `${base}/authentication`, label: t('preferences.sidebar.authentication'), icon: Lock, end: false },
+  ]
+}
+
+/** The tabs of Preferences > Authentication, as `?tab=` values. */
+export const AUTHENTICATION_TABS = ['password', 'connected-accounts', 'connected-apps', 'api-keys'] as const
+export type AuthenticationTab = (typeof AUTHENTICATION_TABS)[number]
+export const AUTHENTICATION_TAB_PARAM = 'tab'
+
+/** Deep link to one tab of Preferences > Authentication. */
+export function authenticationTabPath(tab: AuthenticationTab): string {
+  return tab === 'password'
+    ? '/preferences/authentication'
+    : `/preferences/authentication?${AUTHENTICATION_TAB_PARAM}=${tab}`
+}
+
+/**
+ * Tabs inside a Preferences page that deserve their own palette row. They are
+ * not sidebar rows (the page's sidebar entry covers them); the command palette
+ * lists them so a security-relevant tab like Connected apps is one search away.
+ * Available to every signed-in user, like the pages they live in.
+ */
+export function preferencesTabNavItems(t: Translate): SidebarNavItem[] {
+  return [
+    {
+      to: authenticationTabPath('connected-apps'),
+      label: t('preferences.authentication.tabs.connectedApps'),
+      icon: AppWindow,
+      end: false,
+    },
   ]
 }
 
