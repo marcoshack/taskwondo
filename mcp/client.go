@@ -235,7 +235,13 @@ func (c *Client) send(httpClient *http.Client, method, path string, payload []by
 		if err != nil {
 			return nil, fmt.Errorf("request failed: %w", err)
 		}
-		if resp.StatusCode != http.StatusUnauthorized || attempt > 0 {
+		if resp.StatusCode != http.StatusUnauthorized {
+			return resp, nil
+		}
+		if attempt > 0 {
+			if obs, ok := c.tokens.(retryRefusalObserver); ok {
+				obs.RetryRefused(ctx)
+			}
 			return resp, nil
 		}
 		renewErr := c.tokens.Unauthorized(ctx, token)

@@ -33,6 +33,11 @@ type tokenSource interface {
 	Unauthorized(ctx context.Context, token string) error
 }
 
+// retryRefusalObserver is told when the API also refused the renewed token.
+type retryRefusalObserver interface {
+	RetryRefused(ctx context.Context)
+}
+
 // staticToken is a fixed credential, such as a twk_ API key. It cannot be
 // renewed, so a 401 is final.
 type staticToken struct{ value secret }
