@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -181,23 +182,50 @@ func browserFrom(ctx context.Context) browserOpener {
 	return openBrowser
 }
 
-func openBrowser(url string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "linux":
-		if isWSL() {
-			cmd = exec.Command("cmd.exe", "/c", "start", url)
-		} else {
-			cmd = exec.Command("xdg-open", url)
-		}
-	case "darwin":
-		cmd = exec.Command("open", url)
-	case "windows":
-		cmd = exec.Command("cmd.exe", "/c", "start", url)
-	default:
-		return fmt.Errorf("unsupported platform: %s", runtime.GOOS)
+// openBrowser opens an http(s) URL in the user's browser. The URL is always
+// one argv element handed to a program that opens it, never a command line a
+// shell parses: "cmd /c start" would read the & between query parameters as
+// a command separator.
+func openBrowser(target string) error {
+	wsl := runtime.GOOS == "linux" && isWSL()
+	name, args, err := browserCommand(runtime.GOOS, wsl, exec.LookPath, target)
+	if err != nil {
+		return err
 	}
-	return cmd.Start()
+	return exec.Command(name, args...).Start()
+}
+
+// browserCommand builds the program and arguments that open target. It runs
+// nothing, so a test can check the argv for any platform.
+//
+//   - Windows: rundll32 url.dll,FileProtocolHandler <url>, which hands the URL
+//     to the default handler without a shell.
+//   - WSL: wslview when installed, else the Windows rundll32.exe through
+//     interop, the same way.
+//   - Linux: xdg-open <url>. macOS: open <url>.
+func browserCommand(goos string, wsl bool, lookPath func(string) (string, error), target string) (string, []string, error) {
+	u, err := url.Parse(target)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", nil, errors.New("refusing to open a URL that is not http or https")
+	}
+	switch goos {
+	case "windows":
+		return "rundll32", []string{"url.dll,FileProtocolHandler", target}, nil
+	case "darwin":
+		return "open", []string{target}, nil
+	case "linux":
+		if !wsl {
+			return "xdg-open", []string{target}, nil
+		}
+		if lookPath != nil {
+			if p, err := lookPath("wslview"); err == nil {
+				return p, []string{target}, nil
+			}
+		}
+		return "rundll32.exe", []string{"url.dll,FileProtocolHandler", target}, nil
+	default:
+		return "", nil, fmt.Errorf("no way to open a browser on %s", goos)
+	}
 }
 
 func isWSL() bool {
