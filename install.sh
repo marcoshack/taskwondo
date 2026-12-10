@@ -18,6 +18,7 @@ DO_EXPORT=false
 DO_DOCKER=false
 DO_MANUAL_SETUP=false
 DO_MANUAL_INFO=false
+REMOTE_MCP_ENABLED=false
 
 usage() {
     cat <<EOF
@@ -91,6 +92,91 @@ prompt_value() {
     local value
     read -rp "$prompt_text" value </dev/tty
     echo "${value:-$default}"
+}
+
+# Ask a yes/no question. Args: question. Returns 0 for yes.
+# Non-interactive mode answers no, so opt-in features stay off with -y.
+prompt_yes_no() {
+    local question="$1"
+
+    if $NON_INTERACTIVE; then
+        return 1
+    fi
+
+    local answer
+    read -rp "  $question [y/N] " answer </dev/tty
+    [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
+
+# Set KEY=VALUE in an env file: replaces an existing `KEY=` line or a
+# commented-out `# KEY=` line, else appends. Args: file, key, value.
+set_env_var() {
+    local file="$1"
+    local key="$2"
+    local value="$3"
+    local tmp
+    tmp="$(mktemp)"
+
+    awk -v key="$key" -v value="$value" '
+        !done && ($0 ~ "^" key "=" || $0 ~ "^#[[:space:]]*" key "=") {
+            print key "=" value
+            done = 1
+            next
+        }
+        { print }
+        END { if (!done) print key "=" value }
+    ' "$file" > "$tmp"
+    cat "$tmp" > "$file"
+    rm -f "$tmp"
+}
+
+# The current value of KEY in an env file (last uncommented assignment).
+get_env_var() {
+    local file="$1"
+    local key="$2"
+    awk -F= -v key="$key" '$1 == key { sub(/^[^=]*=/, ""); value = $0 } END { print value }' "$file"
+}
+
+# Offer the remote MCP server (docker-compose.yml's remote-mcp profile).
+# On yes: generate the client secret the API and the mcp container share, add
+# the profile to COMPOSE_PROFILES, and make sure BASE_URL is the public URL
+# connectors will reach. On no (and with -y), nothing is written.
+configure_remote_mcp() {
+    local env_file="$TARGET_DIR/.env"
+
+    echo
+    info "Remote MCP server"
+    echo "  Lets Claude.ai, ChatGPT and other hosted AI assistants use Taskwondo"
+    echo "  through https://<your Taskwondo>/mcp. Their servers must be able to reach"
+    echo "  this install over the internet."
+    if ! prompt_yes_no "Enable the remote MCP server for Claude.ai, ChatGPT and other hosted AI assistants? (needs a public HTTPS URL)"; then
+        return
+    fi
+
+    local current_url public_url
+    current_url="$(get_env_var "$env_file" BASE_URL)"
+    public_url="$(prompt_value "Public HTTPS URL users and connectors open (BASE_URL)" "$current_url")"
+    public_url="${public_url%/}"
+    if [[ "$public_url" != "$current_url" ]]; then
+        set_env_var "$env_file" BASE_URL "$public_url"
+    fi
+    if [[ "$public_url" != https://* ]]; then
+        warn "  BASE_URL ($public_url) is not https. Hosted connectors need a public"
+        warn "  HTTPS URL; set BASE_URL in .env before connecting one."
+    fi
+
+    set_env_var "$env_file" OAUTH_MCP_CLIENT_SECRET "$(generate_hex_32)"
+
+    local profiles
+    profiles="$(get_env_var "$env_file" COMPOSE_PROFILES)"
+    case ",$profiles," in
+        *,remote-mcp,*) ;;
+        ,,) set_env_var "$env_file" COMPOSE_PROFILES "remote-mcp" ;;
+        *)  set_env_var "$env_file" COMPOSE_PROFILES "$profiles,remote-mcp" ;;
+    esac
+
+    ok "  Remote MCP enabled: OAUTH_MCP_CLIENT_SECRET generated, COMPOSE_PROFILES includes remote-mcp."
+    REMOTE_MCP_ENABLED=true
 }
 
 download_file() {
@@ -600,6 +686,7 @@ else
 fi
 
 generate_env
+configure_remote_mcp
 
 # Summary
 echo
@@ -607,6 +694,9 @@ ok "=== Taskwondo Setup Complete ==="
 echo
 printf "  Web UI:  http://localhost:%s\n" "$(_var_get WEB_PORT)"
 printf "  API:     http://localhost:%s\n" "$(_var_get API_PORT)"
+if $REMOTE_MCP_ENABLED; then
+    printf "  MCP:     %s/mcp (add it as a connector in Claude.ai or ChatGPT)\n" "$(get_env_var "$TARGET_DIR/.env" BASE_URL)"
+fi
 echo
 
 # Import from backup or show next steps
