@@ -104,7 +104,7 @@ func TestOAuthRegisterRedirectRules(t *testing.T) {
 		{"https://connector.example.com/cb#frag"}, // fragment
 		{"https://user@connector.example.com/cb"}, // userinfo
 		{"/relative"}, // not absolute
-		{"https://xn--80ak6aa92e.com/cb", "ftp://x/cb"}, // one bad among good
+		{"https://xn--e1afmkfd.example/cb", "ftp://x/cb"}, // one bad among good
 		{"https://сonnector.example.com/cb"},            // Cyrillic homograph
 		{"https://connector.example.com​/cb"},           // zero-width
 		{"https://Connector.example.com/cb"},            // not lowercase
@@ -120,7 +120,7 @@ func TestOAuthRegisterRedirectRules(t *testing.T) {
 		}
 	}
 	for _, uris := range [][]string{
-		{"http://localhost:8080/cb"}, {"http://127.0.0.5/cb"}, {"http://[::1]:7/cb"}, {"https://xn--80ak6aa92e.com/cb"},
+		{"http://localhost:8080/cb"}, {"http://127.0.0.5/cb"}, {"http://[::1]:7/cb"}, {"https://xn--e1afmkfd.example/cb"},
 	} {
 		if w := e.register(map[string]any{"redirect_uris": uris}); w.Code != 201 {
 			t.Fatalf("%v: %d %s", uris, w.Code, w.Body.String())

@@ -37,7 +37,7 @@ func TestCanonicalize(t *testing.T) {
 func TestParseRedirectURI(t *testing.T) {
 	for _, good := range []string{
 		"http://127.0.0.1/callback", "http://127.0.0.1:5/callback", "http://[::1]:7/callback",
-		"https://claude.example.com/api/mcp/auth_callback", "https://xn--80ak6aa92e.com/cb", "https://a.example/cb?x=1",
+		"https://claude.example.com/api/mcp/auth_callback", "https://xn--e1afmkfd.example/cb", "https://a.example/cb?x=1",
 		"http://localhost:3000/cb",
 	} {
 		if _, err := ParseRedirectURI(good); err != nil {
