@@ -250,7 +250,7 @@ ON CONFLICT (id) DO NOTHING;
 **`grant_type=refresh_token`**: `refresh_token`, `client_id`, `resource` (optional; must equal the session's).
 
 - Lock the refresh row. Live and unrotated → set `rotated_at`, issue a new pair in the same session, slide the session's expiry, update `last_used_at` on session and grant.
-- **Replay** of a rotated refresh token (OAuth 2.1 section 4.3.1) revokes its session and every token in it, then `invalid_grant`. Only that device is signed out; strict, no grace window — the client's lock prevents the benign race.
+- **Replay** of a rotated refresh token (OAuth 2.1 section 4.3.1) more than 10 seconds after its rotation revokes its session and every token in it, then `invalid_grant`. Only that device is signed out. **Within 10 seconds** of the rotation it answers `invalid_grant` without revoking anything: hosted connectors refresh from several workers and retry after a lost response, and treating that benign race as theft would force their users to reconnect (settled question 6). The first-party client's file lock still prevents the race locally.
 - Expired, revoked, other client's, revoked session or grant, inactive user → `invalid_grant`.
 
 **Response** (`200`, `Cache-Control: no-store`, `Pragma: no-cache`): `{"access_token": "twko_…", "token_type": "Bearer", "expires_in": 3600, "refresh_token": "twkor_…", "scope": "taskwondo"}`.
@@ -280,7 +280,7 @@ An OAuth token is barred, `403` with code `FORBIDDEN` and the key `oauth_route_b
 | Route | Why |
 |---|---|
 | `POST`, `PATCH`, `DELETE /api/v1/user/api-keys…` | would mint a permanent credential from a revocable one |
-| `POST /api/v1/auth/change-password`, `POST /api/v1/auth/refresh` | password and web-session credentials |
+| `POST /api/v1/auth/change-password`, `POST /api/v1/auth/refresh` | password and web-session credentials. Both also refuse `twk_` keys (`403`, `requires_web_session`): each returns a browser JWT, and a key that could obtain one could consent to OAuth grants and mint keys |
 | `/api/v1/oauth/authorize…`, `/api/v1/oauth/grants…` (writes) | consent and Connected apps are web-session only (above) |
 | `DELETE /api/v1/user/connected-accounts/…` | unlinking a social login changes how the account signs in |
 | `/api/v1/admin…`, every method | instance administration; no MCP tool calls it (`Client.ListWorkflows`, the one caller of `/admin/workflows`, is dead code and is removed with this work) |
@@ -437,6 +437,19 @@ Taskwondo's source, its client ids and this spec are public, and anyone may buil
 
 `README.md` (MCP sign-in), `README_DEV.md` (Vite proxy, new env vars), `MANUAL_INSTALL.md` (reverse-proxy path, `BASE_URL`, operator check), `.env.template`, `mcpb/README.md` and `mcpb/manifest.json` (the `api_key` description), `RELEASE_NOTES.md`, `docs/overview.md` if it lists authentication methods, and AGENTS.md's "Auth" line (JWT + API key + OAuth `twko_`).
 
+# Hardening added at implementation
+
+Settled on 2026-12-09, from a security review before implementation.
+
+- **A storage error is never a `401`** or an `invalid_grant`: token validation answers `503` with `Retry-After`, and the token endpoint a `server_error`, so a database blip can't tell clients they are signed out.
+- **The route bar is backed by a router walk**: a test classifies every authenticated route as OAuth-reachable or barred, so a new route fails CI until someone decides.
+- **Consent requires an active user who need not change their password** (`oauth_password_change_required`), checked by the API, not only the page.
+- **Password reset, password change and an admin reset revoke every OAuth grant** of the user.
+- **Input bounds**: `code_challenge` 43 to 128 base64url characters, `code_verifier` per RFC 7636, `state` at most 1024 bytes.
+- **Redirect URIs** have lowercase ASCII hosts (IDNs as punycode), no userinfo, no fragment, no trailing dot; loopback candidates included.
+- **Code reuse** revokes the session a successful redemption created; a code burned by a failed check revokes nothing on reuse.
+- **Client IP** for every rate limiter is read right to left through `X-Forwarded-For`, trusting only `TRUSTED_PROXIES`.
+
 # Settled questions
 
 Settled on 2026-11-08, before implementation.
@@ -446,6 +459,7 @@ Settled on 2026-11-08, before implementation.
 3. **No read-only scope in this release.** Nothing asks for it, and adding `taskwondo:read` later is additive. Read-only access stays the job of `read` API keys.
 4. **Deactivating a user keeps their grants**: their tokens are refused while the account is inactive and work again on reactivation, as `twk_` keys do. Deleting the user removes everything.
 5. **The CLI consent page stays served and unchanged** in this release. Whether to retire it is decided once released MCP builds have moved to OAuth. Interim hardening (the page forwarding a `state` when a client sends one) helps nobody until a client sends it, so it is not done.
+6. **A 10-second grace window on refresh replay** (settled 2026-12-09): a rotated refresh token presented again within 10 seconds of its rotation is refused without revoking the session. Hosted connectors refresh concurrently and retry after lost responses; a thief replaying within the same 10 seconds of a legitimate rotation is the unlikely case, and the session still dies on any later replay.
 
 # Related
 
