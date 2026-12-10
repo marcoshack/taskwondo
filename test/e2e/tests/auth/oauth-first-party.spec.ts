@@ -7,6 +7,7 @@
 // not depend on what earlier tests left behind. The plain `@playwright/test`
 // `test` is used on purpose: the shared fixtures would create a user per test.
 
+import { randomUUID } from 'crypto';
 import { test, expect } from '@playwright/test';
 import type { APIRequestContext } from '@playwright/test';
 import * as api from '../../lib/api';
@@ -139,9 +140,8 @@ test.describe('OAuth first-party sign-in', () => {
     expect(res.status()).toBe(200);
     const headers = res.headers();
     expect(headers['x-frame-options']?.toUpperCase()).toBe('DENY');
-    // Where a CSP is sent (the API serving the SPA), it must forbid framing too.
-    const csp = headers['content-security-policy'];
-    if (csp) expect(csp).toContain("frame-ancestors 'none'");
+    // Both nginx and the API serving the SPA send a CSP that forbids framing.
+    expect(headers['content-security-policy']).toContain("frame-ancestors 'none'");
   });
 
   test('an unknown client or a duplicated parameter is shown, never redirected', async ({ page }) => {
@@ -347,7 +347,10 @@ test.describe('OAuth first-party sign-in', () => {
     expect(rotated.body.error).toBe('invalid_grant');
   });
 
-  test('a code is bound to its redirect URI and the token endpoint refuses an Authorization header', async ({ page, request }) => {
+  test('a code is bound to its redirect URI, and a public client presenting a secret is invalid_client', async ({
+    page,
+    request,
+  }) => {
     await signInPage(page, user.token);
     const req = newAuthorizeRequest(FIRST_PARTY_CLIENT_ID, loopbackRedirectUri());
     const result = await driveConsent(page, req, 'allow');
@@ -361,6 +364,16 @@ test.describe('OAuth first-party sign-in', () => {
     });
     expect(wrongRedirect.status).toBe(400);
     expect(wrongRedirect.body.error).toBe('invalid_grant');
+
+    // The mismatch burned the code: the right redirect no longer redeems it.
+    const retry = await redeemCode(request, {
+      code: result.code!,
+      clientId: FIRST_PARTY_CLIENT_ID,
+      redirectUri: req.redirectUri,
+      verifier: req.pkce.verifier,
+    });
+    expect(retry.status).toBe(400);
+    expect(retry.body.error).toBe('invalid_grant');
 
     // A public client presenting a secret is invalid_client.
     const withBasic = await request.post(`${BASE_URL}/api/v1/oauth/token`, {
@@ -378,6 +391,11 @@ test.describe('OAuth first-party sign-in', () => {
       redirectUri: loopbackRedirectUri(),
     });
     const bearer = tokens.access_token;
+    const keyIds = async () =>
+      ((await call(request, 'GET', '/api/v1/user/api-keys', user.token)).body.data as Array<{ id: string }>)
+        .map((k) => k.id)
+        .sort();
+    const keysBefore = await keyIds();
 
     const barred: Array<{ method: 'GET' | 'POST' | 'PATCH' | 'DELETE'; path: string; data?: unknown; keys?: string[] }> = [
       { method: 'POST', path: '/api/v1/user/api-keys', data: { name: 'from oauth', permissions: ['write'] } },
@@ -395,7 +413,7 @@ test.describe('OAuth first-party sign-in', () => {
       {
         method: 'POST',
         path: '/api/v1/oauth/authorize',
-        data: { client_id: FIRST_PARTY_CLIENT_ID, redirect_uri: loopbackRedirectUri(), decision: 'allow' },
+        data: { client_id: FIRST_PARTY_CLIENT_ID, redirect_uri: loopbackRedirectUri(), decision: 'allow', user_id: user.id },
         keys: ['oauth_route_barred', 'oauth_requires_web_session'],
       },
       { method: 'DELETE', path: `/api/v1/oauth/grants/${NIL_UUID}`, keys: ['oauth_route_barred', 'oauth_requires_web_session'] },
@@ -425,9 +443,12 @@ test.describe('OAuth first-party sign-in', () => {
     expect((await call(request, 'GET', '/api/v1/user/api-keys', bearer)).status).toBe(200);
     expect((await call(request, 'GET', '/api/v1/default/projects', bearer)).status).toBe(200);
 
-    // Nothing above minted a key.
+    // Nothing above minted a key, under either name.
     const keys = await call(request, 'GET', '/api/v1/user/api-keys', user.token);
-    expect((keys.body.data as Array<{ name: string }>).map((k) => k.name)).not.toContain('from oauth');
+    const names = (keys.body.data as Array<{ name: string }>).map((k) => k.name);
+    expect(names).not.toContain('from oauth');
+    expect(names).not.toContain('encoded');
+    expect(await keyIds()).toEqual(keysBefore);
 
     // The refresh token is never a bearer.
     const asBearer = await call(request, 'GET', '/api/v1/auth/me', tokens.refresh_token!);
@@ -565,7 +586,7 @@ test.describe('Keys and web sessions (hardening)', () => {
 
   test('a user who must change their password cannot consent', async ({ page, request }) => {
     const adminToken = getAdminToken();
-    const email = `e2e-oauth-forced-${Date.now()}@test.local`;
+    const email = `e2e-oauth-forced-${randomUUID().slice(0, 8)}@test.local`;
     const created = await api.createUser(request, adminToken, email, 'E2E Forced Change');
     try {
       const temp = await api.login(request, email, created.temporary_password);
@@ -587,6 +608,7 @@ test.describe('Keys and web sessions (hardening)', () => {
       const decide = await call(request, 'POST', '/api/v1/oauth/authorize', temp.token, {
         ...Object.fromEntries(params),
         decision: 'allow',
+        user_id: created.user.id,
       });
       expect(decide.status).toBe(403);
       expect(errorKey(decide.body)).toBe('oauth_password_change_required');
@@ -600,6 +622,52 @@ test.describe('Keys and web sessions (hardening)', () => {
     } finally {
       await api.deactivateUser(request, adminToken, created.user.id).catch(() => {});
     }
+  });
+
+  test('a decision for another account than the one shown is refused', async ({ page, request }) => {
+    const req = newAuthorizeRequest(FIRST_PARTY_CLIENT_ID, loopbackRedirectUri());
+    const params = {
+      client_id: req.clientId,
+      redirect_uri: req.redirectUri,
+      response_type: 'code',
+      state: req.state,
+      code_challenge: req.pkce.challenge,
+      code_challenge_method: 'S256',
+      decision: 'allow',
+    };
+
+    // Over HTTP: the id is required, and must be the caller's.
+    const missing = await call(request, 'POST', '/api/v1/oauth/authorize', user.token, params);
+    expect(missing.status).toBe(400);
+    const other = await call(request, 'POST', '/api/v1/oauth/authorize', user.token, { ...params, user_id: NIL_UUID });
+    expect(other.status).toBe(409);
+    expect(errorKey(other.body)).toBe('oauth_account_changed');
+
+    // In the browser: the page shows this user, then another tab signs in as
+    // someone else (the session lives in localStorage, shared by every tab).
+    let redirected = false;
+    const target = new URL(req.redirectUri);
+    await page.route(
+      (url) => url.origin === target.origin,
+      async (route) => {
+        redirected = true;
+        await route.fulfill({ status: 200, body: 'unexpected' });
+      },
+    );
+    await signInPage(page, user.token);
+    await page.goto(authorizeUrl(req));
+    await expect(page.getByRole('heading', { name: CONSENT_HEADING })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText(`Signed in as ${user.displayName} (${user.email})`)).toBeVisible();
+    await page.evaluate((token) => window.localStorage.setItem('taskwondo_token', token), getAdminToken());
+
+    await page.getByRole('button', { name: 'Allow', exact: true }).click();
+    await expect(page.getByRole('alert')).toHaveText(
+      'You signed in as a different account in another tab. Reload this page to continue.',
+    );
+    await expect(page.getByRole('button', { name: 'Reload page' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Allow', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Deny', exact: true })).toHaveCount(0);
+    expect(redirected).toBe(false);
   });
 
   for (const evil of ['//evil.example.com/steal', '/\\evil.example.com/steal']) {

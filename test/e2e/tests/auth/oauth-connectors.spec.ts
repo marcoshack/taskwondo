@@ -5,7 +5,7 @@
 // One user shared by the file (serial), per AGENTS.md's login budget note.
 
 import { test, expect } from '@playwright/test';
-import type { APIRequestContext } from '@playwright/test';
+import type { APIRequestContext, Route } from '@playwright/test';
 import {
   CONNECTED_APPS_PATH,
   CONSENT_HEADING,
@@ -75,9 +75,9 @@ test.describe('Connector registration', () => {
       'taskwondo-mcp-remote',
       'Official TASKWONDO helper',
       // Bidi override inside the word: stripped first, then matched.
-      'Task‮wondo Sync',
+      'Task\u202ewondo Sync',
       // Zero-width joiner (a format character) inside the word.
-      'Taskw‍ondo',
+      'Taskw\u200dondo',
     ];
     for (const name of posing) {
       const res = await registerClient(request, { client_name: name, redirect_uris: [connectorRedirectUri()] });
@@ -102,10 +102,10 @@ test.describe('Connector registration', () => {
 
   test('redirect URIs that could mislead the consent page are refused', async ({ request }) => {
     const refused = [
-      // Cyrillic "а" in place of the Latin one: a homograph.
-      'https://exаmple.com/callback',
+      // Cyrillic "\u0430" in place of the Latin "a": a homograph.
+      'https://ex\u0430mple.com/callback',
       // A zero-width space in the host.
-      'https://exa​mple.com/callback',
+      'https://exa\u200bmple.com/callback',
       // Userinfo can make the visible host lie.
       'https://claude.ai@evil.example.com/callback',
       // A fragment.
@@ -142,7 +142,7 @@ test.describe('Connector registration', () => {
     // No redirect URI at all.
     const none = await registerClient(request, { client_name: 'E2E None', redirect_uris: [] });
     expect(none.status).toBe(400);
-    expect(['invalid_redirect_uri', 'invalid_client_metadata']).toContain(none.body.error);
+    expect(none.body.error).toBe('invalid_redirect_uri');
 
     // An unparseable body.
     const garbled = await request.post(`${BASE_URL}/api/v1/oauth/register`, {
@@ -189,13 +189,37 @@ test.describe('Connector consent', () => {
     await expect(page.getByTestId('oauth-consent-connector-warning')).toBeVisible();
   });
 
-  test('a connector asking for the API resource is sent back with invalid_target', async ({ page, request }) => {
+  test('a connector asking for the API resource gets invalid_target only after a click', async ({ page, request }) => {
     const redirectUri = connectorRedirectUri();
+    const host = new URL(redirectUri).host;
     const client = await registerConnector(request, uniqueName('E2E Connector'), redirectUri);
 
     await signInPage(page, user.token);
+    // Any navigation to the connector before the click is a failure: an
+    // off-site redirect nobody asked for (RFC 9700, section 4.11.2).
+    let navigatedEarly = false;
+    const early = (url: URL) => url.origin === new URL(redirectUri).origin;
+    const earlyHandler = async (route: Route) => {
+      navigatedEarly = true;
+      await route.fulfill({ status: 200, contentType: 'text/html', body: 'too early' });
+    };
+    await page.route(early, earlyHandler);
+
     const req = newAuthorizeRequest(client.client_id, redirectUri, { resource: API_RESOURCE });
-    const result = await captureRedirect(page, redirectUri, () => page.goto(authorizeUrl(req), { waitUntil: 'commit' }));
+    await page.goto(authorizeUrl(req));
+    await expect(page.getByRole('heading', { name: "Can't continue signing in" })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId('oauth-consent-redirect-error')).toContainText(host);
+    await expect(page.getByText('Error code: invalid_target')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Allow', exact: true })).toHaveCount(0);
+    const back = page.getByRole('button', { name: `Return to ${host}` });
+    await expect(back).toBeVisible();
+    // Give a stray automatic redirect the time it would need.
+    await page.waitForTimeout(1_000);
+    expect(navigatedEarly).toBe(false);
+    expect(new URL(page.url()).pathname).toBe('/oauth/authorize');
+    await page.unroute(early, earlyHandler);
+
+    const result = await captureRedirect(page, redirectUri, () => back.click());
     expect(result.error).toBe('invalid_target');
     expect(result.state).toBe(req.state);
     expect(result.iss).toBe(ISSUER);
