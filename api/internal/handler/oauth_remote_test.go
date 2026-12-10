@@ -490,6 +490,24 @@ func TestOAuthConnectorTokenCarriesNoAdminPower(t *testing.T) {
 	if code := get(adminJWT); code != http.StatusOK {
 		t.Fatalf("admin's web session: %d", code)
 	}
+	// /auth/me reports the role each principal acts with.
+	role := func(tok string) string {
+		w := e.me(tok)
+		if w.Code != http.StatusOK {
+			t.Fatalf("/auth/me: %d %s", w.Code, w.Body.String())
+		}
+		return decodeMap(t, w)["data"].(map[string]any)["global_role"].(string)
+	}
+	// The connector's own token is for the MCP resource; the exchanged
+	// token is how a connector reaches /auth/me.
+	if r := role(child.Access); r != model.RoleUser {
+		t.Fatalf("/auth/me for the admin's exchanged token: global_role %q", r)
+	}
+	for name, tok := range map[string]string{"first-party": first.Access, "web session": adminJWT} {
+		if r := role(tok); r != model.RoleAdmin {
+			t.Fatalf("/auth/me for the admin's %s: global_role %q", name, r)
+		}
+	}
 	// A regular member reaches it through a connector as usual.
 	ownerChild := e.tokensFrom(e.exchange(e.connectorTokens(owner).Access))
 	if code := get(ownerChild.Access); code != http.StatusOK {

@@ -229,6 +229,9 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	h.populatePortalProjects(r.Context(), info.UserID, &resp)
 	if info.IsOAuth() {
 		resp.OAuthClient = &oauthClientInfo{ClientID: info.ClientID, ClientName: info.KeyName}
+		// Report the role the principal acts with, not the stored one: a
+		// connector or exchanged token is a regular user even for an admin.
+		resp.GlobalRole = info.GlobalRole
 	}
 
 	writeData(w, http.StatusOK, resp)
