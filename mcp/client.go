@@ -563,6 +563,9 @@ type Attachment struct {
 // optional; without it the part is sent as application/octet-stream.
 func (c *Client) UploadAttachment(projectKey string, itemNumber int, filename string, content []byte, contentType, comment string) (*Attachment, error) {
 	var body bytes.Buffer
+	// Room for the content and the part headers, so the buffer is filled
+	// once instead of regrown (and copied) as the file is written.
+	body.Grow(len(content) + len(filename) + len(comment) + 1024)
 	writer := multipart.NewWriter(&body)
 
 	var part io.Writer

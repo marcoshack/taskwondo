@@ -167,20 +167,36 @@ func uploadResult(displayID string, attachment *Attachment) *mcp.CallToolResult 
 }
 
 // decodeBase64 accepts standard and URL-safe alphabets, padded or not, and
-// ignores line breaks some encoders insert.
+// ignores line breaks some encoders insert. It picks the one encoding the
+// input can be and decodes once, so a large upload is not copied for
+// every attempt.
 func decodeBase64(s string) ([]byte, error) {
-	s = strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
-			return -1
-		}
-		return r
-	}, s)
-	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-		if b, err := enc.DecodeString(s); err == nil {
-			return b, nil
-		}
+	if strings.ContainsAny(s, "\n\r\t ") {
+		s = strings.Map(func(r rune) rune {
+			if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
+				return -1
+			}
+			return r
+		}, s)
 	}
-	return nil, errors.New("invalid base64")
+	urlSafe := strings.ContainsAny(s, "-_")
+	padded := strings.HasSuffix(s, "=") || len(s)%4 == 0
+	var enc *base64.Encoding
+	switch {
+	case urlSafe && padded:
+		enc = base64.URLEncoding
+	case urlSafe:
+		enc = base64.RawURLEncoding
+	case padded:
+		enc = base64.StdEncoding
+	default:
+		enc = base64.RawStdEncoding
+	}
+	b, err := enc.DecodeString(s)
+	if err != nil {
+		return nil, errors.New("invalid base64")
+	}
+	return b, nil
 }
 
 // handleDownloadAttachmentFile is the stdio download: it writes a local file.
@@ -260,7 +276,12 @@ func handleDownloadAttachmentInline(ctx context.Context, request mcp.CallToolReq
 		return tooLarge(att.SizeBytes), nil
 	}
 
+	// Sized from the listing, so the buffer is not regrown (and copied) as
+	// the download arrives.
 	var buf bytes.Buffer
+	if att.SizeBytes > 0 {
+		buf.Grow(int(att.SizeBytes) + 1)
+	}
 	n, respType, err := client.DownloadAttachmentTo(projectKey, itemNumber, attachmentID, &buf, limit)
 	if errors.Is(err, errAttachmentTooLarge) {
 		size := att.SizeBytes

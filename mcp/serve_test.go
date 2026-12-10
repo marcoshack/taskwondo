@@ -185,6 +185,7 @@ func testServeConfig(apiURL string) *serveConfig {
 		trustedProxies:     nil,
 		trustedProxyHops:   1,
 		maxAttachmentBytes: defaultMaxAttachmentBytes,
+		maxConcurrentLarge: defaultMaxLarge,
 	}
 }
 
@@ -375,7 +376,8 @@ func TestServeConfigDefaults(t *testing.T) {
 	if cfg.issuer != "https://taskwondo.example.com" {
 		t.Errorf("issuer = %q", cfg.issuer)
 	}
-	if cfg.addr != ":8090" || cfg.rateLimit != 300 || cfg.rateBurst != 60 || cfg.maxAttachmentBytes != 10485760 {
+	if cfg.addr != ":8090" || cfg.rateLimit != 300 || cfg.rateBurst != 60 || cfg.maxAttachmentBytes != 10485760 ||
+		cfg.maxConcurrentLarge != 2 {
 		t.Errorf("defaults = %+v", cfg)
 	}
 	wantProxies := []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128"), netip.MustParsePrefix("172.16.0.0/12")}
@@ -409,6 +411,7 @@ func TestServeConfigRefusesStartup(t *testing.T) {
 		"zero proxy hops":       {"TASKWONDO_MCP_TRUSTED_PROXY_HOPS": "0"},
 		"bad proxy hops":        {"TASKWONDO_MCP_TRUSTED_PROXY_HOPS": "two"},
 		"negative attachment":   {"TASKWONDO_MCP_MAX_ATTACHMENT_BYTES": "-1"},
+		"zero concurrent large": {"TASKWONDO_MCP_MAX_CONCURRENT_ATTACHMENTS": "0"},
 		"bad listen address":    {"TASKWONDO_MCP_ADDR": "8090"},
 	}
 	for name, override := range cases {

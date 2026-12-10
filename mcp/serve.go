@@ -35,6 +35,7 @@ type serveConfig struct {
 	trustedProxies     []netip.Prefix
 	trustedProxyHops   int
 	maxAttachmentBytes int64
+	maxConcurrentLarge int
 }
 
 // stdioOnlyVariables configure the local server and are ignored in serve mode.
@@ -126,6 +127,10 @@ func loadServeConfig(getenv func(string) string) (*serveConfig, []string, error)
 	}
 	cfg.maxAttachmentBytes = int64(maxBytes)
 
+	if cfg.maxConcurrentLarge, err = positiveIntEnv(getenv, "TASKWONDO_MCP_MAX_CONCURRENT_ATTACHMENTS", defaultMaxLarge); err != nil {
+		return nil, warnings, err
+	}
+
 	return cfg, warnings, nil
 }
 
@@ -162,6 +167,7 @@ type remoteServer struct {
 	// for authenticated ones, per connector token.
 	ipLimiter      *rateLimiter
 	subjectLimiter *rateLimiter
+	large          *largeGate
 	challenge      challenger
 	mcp            http.Handler
 	metadata       []byte
@@ -186,6 +192,7 @@ func newRemoteServer(cfg *serveConfig, log zerolog.Logger) *remoteServer {
 		exchanger:      newTokenExchanger(cfg.apiURL, cfg.clientSecret, log),
 		ipLimiter:      newRateLimiter(cfg.rateLimit, cfg.rateBurst),
 		subjectLimiter: newRateLimiter(cfg.rateLimit, cfg.rateBurst),
+		large:          newLargeGate(cfg.maxConcurrentLarge),
 		challenge:      challenger{metadataURL: cfg.metadataURL()},
 		mcp:            streamable,
 		metadata:       metadata,
@@ -285,14 +292,18 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.requestBodyLimit()))
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeEnvelopeError(w, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE",
-				fmt.Sprintf("request body larger than %d bytes", s.cfg.requestBodyLimit()))
-			return
-		}
+	// A large request holds its slot until its reply is written.
+	slot := &largeSlot{gate: s.large}
+	defer slot.release()
+	body, prefix, err := openBody(r.Context(), w, r, s.cfg.requestBodyLimit(), slot)
+	switch {
+	case errors.Is(err, errServerBusy):
+		writeBusy(w, prefix)
+		return
+	case body.tooLarge:
+		s.writeTooLarge(w)
+		return
+	case err != nil:
 		writeEnvelopeError(w, http.StatusBadRequest, "BAD_REQUEST", "could not read the request body")
 		return
 	}
@@ -302,23 +313,30 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 	ctx := withCredentials(r.Context(), exchangedCredentials{apiURL: s.cfg.apiURL, source: source})
 	ctx = s.log.WithContext(ctx)
 	ctx = withServeInfo(ctx, &serveInfo{maxAttachmentBytes: s.cfg.maxAttachmentBytes, webBaseURL: s.cfg.issuer})
+	ctx = withLargeSlot(ctx, slot)
 	inner := r.WithContext(ctx)
-	inner.Body = io.NopCloser(bytes.NewReader(body))
-	inner.ContentLength = int64(len(body))
+	inner.Body = body
 
 	// The reply is held until the call is over: a tool that learned mid-call
 	// that the credential is dead turns it into the 401 or the 503.
 	rec := newBufferedResponse()
 	s.mcp.ServeHTTP(rec, inner)
 
-	switch outcome.get() {
-	case http.StatusUnauthorized:
+	switch {
+	case body.tooLarge:
+		s.writeTooLarge(w)
+	case outcome.get() == http.StatusUnauthorized:
 		s.challenge.unauthorized(w, true)
-	case http.StatusServiceUnavailable:
+	case outcome.get() == http.StatusServiceUnavailable:
 		writeUnavailable(w)
 	default:
 		rec.copyTo(w)
 	}
+}
+
+func (s *remoteServer) writeTooLarge(w http.ResponseWriter) {
+	writeEnvelopeError(w, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE",
+		fmt.Sprintf("request body larger than %d bytes", s.cfg.requestBodyLimit()))
 }
 
 // bufferedResponse collects a handler's reply so it can be replaced.
