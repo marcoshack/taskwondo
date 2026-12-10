@@ -69,6 +69,8 @@ type oauthEnv struct {
 	nowMu sync.Mutex
 	now   time.Time
 
+	projects *ProjectHandler
+
 	user *model.User
 	jwt  string
 
@@ -111,6 +113,8 @@ func newOAuthEnv(t *testing.T, opts ...envOption) *oauthEnv {
 	e.svc = service.NewOAuthServerService(e.repo, e.users, e.settings, e.cfg)
 	e.svc.SetClock(e.clock)
 	e.authSvc.SetOAuthRevoker(e.svc)
+	e.projects = NewProjectHandler(service.NewProjectService(newMockProjectRepo(), newMockProjectMemberRepo(), e.users, newMockWorkflowRepo(),
+		newMockTypeWorkflowRepo(), e.settings, newMockProjectInviteRepo(), noopInboxRepo{}, noopWatcherRepo{}, noopUserSettingRepo{}), testOAuthIssuer)
 	e.user = e.addUser("ada@example.com")
 	e.jwt = e.jwtFor(e.user)
 	e.handler = e.buildRouter()
@@ -198,6 +202,7 @@ func (e *oauthEnv) buildRouter() http.Handler {
 			r.Get("/admin/stats", okHandler)
 			r.Post("/admin/users", okHandler)
 			r.Get("/users", okHandler)
+			r.Get("/{namespace}/projects/{projectKey}", e.projects.Get)
 			r.Post("/{namespace}/projects/{projectKey}/items", okHandler)
 		})
 	})

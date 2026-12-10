@@ -347,6 +347,51 @@ func TestOAuthExchange(t *testing.T) {
 
 const OAuthTestAccessTTL = time.Hour
 
+// An instance admin acting through a connector acts as a regular user: the
+// exchanged token cannot read a project the admin is not a member of, while
+// the admin's first-party token and user API key can, as before.
+func TestOAuthConnectorTokenCarriesNoAdminPower(t *testing.T) {
+	e := newOAuthEnv(t, withRemoteMCP())
+	owner := e.addUser("owner@example.com")
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/default/projects", strings.NewReader(`{"name":"Secret","key":"SEC"}`))
+	req = req.WithContext(model.ContextWithAuthInfo(req.Context(), &model.AuthInfo{UserID: owner.ID, Email: owner.Email, GlobalRole: model.RoleUser}))
+	cw := httptest.NewRecorder()
+	e.projects.Create(cw, req)
+	if cw.Code != http.StatusCreated {
+		t.Fatalf("creating project: %d %s", cw.Code, cw.Body.String())
+	}
+
+	admin := e.addUser("admin@example.com")
+	admin.GlobalRole = model.RoleAdmin
+	adminJWT := e.jwtFor(admin)
+	get := func(tok string) int {
+		return e.do(http.MethodGet, "/api/v1/default/projects/SEC", nil, bearer(tok)).Code
+	}
+
+	conn := e.connectorTokens(admin)
+	child := e.tokensFrom(e.exchange(conn.Access))
+	if code := get(child.Access); code != http.StatusNotFound {
+		t.Fatalf("admin's connector-derived token read a foreign project: %d", code)
+	}
+
+	code, verifier := e.authorizeFor(model.OAuthClientMCP, testLoopback, bearer(adminJWT))
+	first := e.tokensFrom(e.redeem(model.OAuthClientMCP, code, verifier, testLoopback))
+	if code := get(first.Access); code != http.StatusOK {
+		t.Fatalf("admin's first-party token: %d", code)
+	}
+	if code := get(e.apiKey(admin, "write")); code != http.StatusOK {
+		t.Fatalf("admin's twk_ key: %d", code)
+	}
+	if code := get(adminJWT); code != http.StatusOK {
+		t.Fatalf("admin's web session: %d", code)
+	}
+	// A regular member reaches it through a connector as usual.
+	ownerChild := e.tokensFrom(e.exchange(e.connectorTokens(owner).Access))
+	if code := get(ownerChild.Access); code != http.StatusOK {
+		t.Fatalf("member's connector-derived token: %d", code)
+	}
+}
+
 func TestOAuthExchangeRefusals(t *testing.T) {
 	e := newOAuthEnv(t, withRemoteMCP())
 	conn := e.connectorTokens(e.user)

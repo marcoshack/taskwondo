@@ -382,7 +382,7 @@ func (s *OAuthServerService) ValidateOAuthAccessToken(ctx context.Context, token
 	info := &model.AuthInfo{
 		UserID:      st.Grant.UserID,
 		Email:       st.UserEmail,
-		GlobalRole:  st.UserGlobalRole,
+		GlobalRole:  principalGlobalRole(st),
 		Permissions: []string{model.PermissionWrite},
 		KeyType:     model.KeyTypeOAuth,
 		KeyID:       st.Grant.ID,
@@ -397,6 +397,19 @@ func (s *OAuthServerService) ValidateOAuthAccessToken(ctx context.Context, token
 		info.Actor = *st.Token.ActorClientID
 	}
 	return info, nil
+}
+
+// principalGlobalRole is the instance role an OAuth principal acts with. A
+// first-party client keeps the user's role, like a user API key does. A
+// connector (a dynamically registered client, and every exchanged token,
+// whose subject is always a connector) acts as a regular user even for an
+// instance admin: no service-level admin bypass reaches data the admin is not
+// a member of through a third-party app.
+func principalGlobalRole(st *model.OAuthTokenState) string {
+	if st.Client.FirstParty && st.Token.ParentTokenHash == nil {
+		return st.UserGlobalRole
+	}
+	return model.RoleUser
 }
 
 // refuseAccess returns why an access token is not usable, or "".
