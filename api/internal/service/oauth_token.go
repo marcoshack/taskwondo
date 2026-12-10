@@ -127,14 +127,15 @@ func (s *OAuthServerService) Token(ctx context.Context, req TokenRequest) (*Toke
 		}
 		return resp, err
 	}
+	if !s.knownGrantType(req.GrantType) {
+		return nil, errUnsupportedGrantType()
+	}
 	if req.GrantType == model.OAuthGrantTokenExchange {
+		// Token exchange always needs the confidential client's secret.
 		return nil, errInvalidClient()
 	}
 	if len(req.Duplicated) > 0 {
 		return nil, errInvalidRequest("parameters must not be repeated")
-	}
-	if !s.knownGrantType(req.GrantType) {
-		return nil, errUnsupportedGrantType()
 	}
 	c, err := s.repo.GetClient(ctx, client.id)
 	if errors.Is(err, model.ErrNotFound) {

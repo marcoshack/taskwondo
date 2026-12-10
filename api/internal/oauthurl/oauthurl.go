@@ -84,12 +84,6 @@ func IsLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// IsLoopbackLiteral reports whether a hostname is one of the two literals the
-// first-party native clients use: 127.0.0.1 or ::1 (RFC 8252 section 7.3).
-func IsLoopbackLiteral(host string) bool {
-	return host == "127.0.0.1" || host == "::1"
-}
-
 // RedirectURI is a parsed, syntactically valid redirect URI.
 type RedirectURI struct {
 	Raw      string
