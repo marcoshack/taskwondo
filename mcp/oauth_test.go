@@ -1089,6 +1089,35 @@ func TestTokenFileSymlinkRefused(t *testing.T) {
 	}
 }
 
+func TestCredentialsSymlinkRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows; the reparse-point check is exercised by the build")
+	}
+	a := newAuthServer(t)
+	a.legacyKeys["twk_planted"] = true
+	dir := stdioEnv(t, a)
+	target := filepath.Join(t.TempDir(), "planted.json")
+	data, _ := json.Marshal(map[string]any{"url": a.URL, "api_key": "twk_planted"})
+	if err := os.WriteFile(target, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, credentialsPath(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCredentialsRaw(dir); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("load = %v, want a refusal", err)
+	}
+	r := callTool(t, newMCPServer(modeStdio, &toolSession{}, newStdioCredentials()), context.Background(), "list_projects", nil)
+	if !r.IsError {
+		t.Fatal("a symlinked credentials.json was used")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.resourceAuths) != 0 {
+		t.Fatalf("the planted key was sent: %v", a.resourceAuths)
+	}
+}
+
 func TestOAuthDirSymlinkRefused(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks need privileges on Windows")
