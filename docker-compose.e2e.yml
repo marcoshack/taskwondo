@@ -83,6 +83,20 @@ services:
       ADMIN_PASSWORD: "E2eAdminPass123!"
       AUTH_RATE_LIMIT: "5000"
       AUTH_RATE_BURST: "500"
+      # Every spec reaches the OAuth endpoints from the one Playwright container
+      # (through nginx), so the per-IP and exchange budgets are raised.
+      OAUTH_RATE_LIMIT: "5000"
+      OAUTH_RATE_BURST: "500"
+      OAUTH_REGISTER_RATE_LIMIT: "5000"
+      OAUTH_REGISTER_RATE_BURST: "500"
+      OAUTH_EXCHANGE_RATE_LIMIT: "5000"
+      OAUTH_EXCHANGE_RATE_BURST: "500"
+      OAUTH_EXCHANGE_FAILURE_LIMIT: "5000"
+      OAUTH_EXCHANGE_FAILURE_BURST: "500"
+      # Remote MCP on, with the fixed test secret the mcp service also uses.
+      # Test-only value; never use it on a real install.
+      OAUTH_MCP_CLIENT_SECRET: "e2e-remote-mcp-client-secret-0123456789abcdef"
+      OAUTH_MCP_RESOURCE_URL: "http://web/mcp"
       BASE_URL: "http://web:80"
       NATS_URL: "nats://nats:4222"
       LOG_LEVEL: "info"
@@ -117,14 +131,38 @@ services:
       LOG_FORMAT: "text"
     restart: "no"
 
+  mcp:
+    build:
+      context: ./mcp
+      dockerfile: ../docker/Dockerfile.mcp
+      args:
+        VERSION: "e2e"
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      TASKWONDO_API_URL: "http://api:8080"
+      # The canonical forms of BASE_URL (http://web:80): the API drops the
+      # default port when it derives its issuer, and these must equal it.
+      TASKWONDO_MCP_RESOURCE_URL: "http://web/mcp"
+      TASKWONDO_MCP_ISSUER: "http://web"
+      TASKWONDO_MCP_CLIENT_SECRET: "e2e-remote-mcp-client-secret-0123456789abcdef"
+      # Every spec comes from the one Playwright container.
+      TASKWONDO_MCP_RATE_LIMIT: "6000"
+      TASKWONDO_MCP_RATE_BURST: "1000"
+    restart: "no"
+
   web:
     build:
       context: .
       dockerfile: docker/Dockerfile.web
     # No host port: the E2E stack is fully internal. Playwright reaches the
-    # frontend over the Compose network at http://web:80 (see playwright BASE_URL).
+    # frontend over the Compose network at http://web:80 (see playwright BASE_URL),
+    # and the remote MCP server at http://web:80/mcp through nginx.
     depends_on:
       api:
+        condition: service_healthy
+      mcp:
         condition: service_healthy
     restart: "no"
 

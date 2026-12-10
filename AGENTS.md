@@ -73,7 +73,7 @@ Path alias: `@/` → `src/`. Vite proxies `/api` to `:8080` in dev.
 - **Routing**: chi router. URL identifiers are project keys (not UUIDs): `/projects/:projectKey/items/:itemNumber`
 - **Work item numbers**: Per-project sequential integers, incremented atomically during insert
 - **IDs**: UUIDv7 for time-ordered entities (work items, events), UUIDv4 elsewhere
-- **Auth**: JWT + API key (`twk_<hex>`) middleware. Passwords bcrypt-hashed, API keys SHA-256 hashed.
+- **Auth**: JWT + API key (`twk_<hex>`) + OAuth access token (`twko_<hex>`) middleware. Passwords bcrypt-hashed; API keys, OAuth codes and tokens SHA-256 hashed. The API is also an OAuth 2.1 authorization server (`docs/specs/oauth.md`): a `twko_` token acts as its user with `write`, minus a deny-list of credential, consent, admin and metrics routes, and is accepted only when issued for the API resource (`<BASE_URL>/api`). Connector tokens for the remote MCP server are bound to `<BASE_URL>/mcp` and refused by the API (`docs/specs/remote_mcp.md`).
 - **Pagination**: Cursor-based (last item ID), not page numbers
 - **Soft deletes**: All queries filter `WHERE deleted_at IS NULL`
 - **Workflow statuses**: Categories (todo, in_progress, done, cancelled) drive resolved_at and board column logic
@@ -113,8 +113,9 @@ Always ask before making breaking API changes. Deprecation pattern: keep old par
 | API        | 8080 (local only) | internal (via nginx `/api` proxy) |
 | PostgreSQL | 5432     | -         |
 | MinIO      | 9000/9001| -         |
+| MCP (remote, `taskwondo-mcp serve`) | 8090 (`DEV_REMOTE_MCP=1 make dev`) | internal (via nginx `/mcp`; `remote-mcp` profile) |
 
-The API is not exposed directly in Docker — all API traffic goes through the nginx container's `/api` reverse proxy. Port 8080 is only used when running the API locally with `make dev-api`.
+The API is not exposed directly in Docker — all API traffic goes through the nginx container's `/api` reverse proxy (plus `/.well-known/oauth-*` for OAuth discovery). Port 8080 is only used when running the API locally with `make dev-api`. The remote MCP container is optional; nginx sends `/mcp` and the MCP protected-resource metadata to it and answers `404` when it is not running. Vite proxies the same paths in dev.
 
 Health: `GET /healthz` (liveness), `GET /readyz` (readiness + DB ping)
 
@@ -129,6 +130,8 @@ In-package mocks (mock structs implementing repository interfaces) and `httptest
 
 ### MCP server (`mcp/`)
 `make test-mcp` (also part of `make test`). Tool handlers are tested at their own entry point: an `httptest` server standing in for the API, `TASKWONDO_URL`/`TASKWONDO_API_KEY` set with `t.Setenv`, and `activeNamespace` pinned so `getClientForDisplayID` resolves without a search round trip. See `mcp/tools_test.go`.
+
+Serve mode (`taskwondo-mcp serve`, the remote server) is tested the same way at its HTTP entry point: an `httptest` server standing in for the API's token-exchange and REST endpoints, requests sent to the `/mcp` handler with a bearer, and the environment set with `t.Setenv`. It reads only the `TASKWONDO_MCP_*` / `TASKWONDO_API_URL` variables, never a credentials file. Locally, `DEV_REMOTE_MCP=1 make dev` runs it under air with the fixed dev/e2e client secret.
 
 ### Frontend (`web/`)
 Vitest for unit tests. Tests use `*.test.ts` naming and live alongside source files. Covers i18n validation (missing keys, extra keys, placeholder consistency, untranslated values) and the pure helpers under `web/src/utils/` (navigation catalog, palette matching, key sequences). No component tests — functional coverage comes from E2E.

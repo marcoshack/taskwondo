@@ -1,4 +1,4 @@
-.PHONY: build push help setup setup-shell dev dev-stop dev-db dev-api dev-web dev-worker up down logs logs-api migrate migrate-new test test-api test-mcp test-web test-e2e test-e2e-dev test-e2e-report test-storage-migration check-env check-tools check-tools-api check-tools-web check-toolchain check-air release build-mcp build-mcp-linux build-mcp-darwin build-mcp-windows build-mcpb build-worker lint-ci
+.PHONY: build push help setup setup-shell dev dev-stop dev-db dev-api dev-web dev-worker dev-mcp up down logs logs-api migrate migrate-new test test-api test-mcp test-web test-e2e test-e2e-dev test-e2e-report test-storage-migration check-env check-tools check-tools-api check-tools-web check-toolchain check-air release build-mcp build-mcp-linux build-mcp-darwin build-mcp-windows build-mcpb build-worker lint-ci
 
 # Required environment variables (checked by sourcing .env)
 REQUIRED_VARS := POSTGRES_USER POSTGRES_PASSWORD MINIO_ROOT_USER MINIO_ROOT_PASSWORD JWT_SECRET DATABASE_URL STORAGE_ACCESS_KEY STORAGE_SECRET_KEY
@@ -156,11 +156,37 @@ check-env: check-tools ## Verify .env exists and has all required variables
 
 # --- Development ---
 
-dev: check-env check-air dev-services ## Start all services for development (API + Web + Worker)
+# Remote MCP in dev: `DEV_REMOTE_MCP=1 make dev` also runs `taskwondo-mcp serve`
+# under air on :8090, and Vite proxies /mcp and the MCP metadata to it. Both
+# sides share a fixed client secret — the same one the e2e stack uses, public
+# in this repository, and never to be used on a real install. The API's
+# BASE_URL becomes the Vite URL so the OAuth issuer, the MCP resource and the
+# consent page all live where the browser is.
+DEV_URL := http://localhost:5173
+DEV_MCP_CLIENT_SECRET := e2e-remote-mcp-client-secret-0123456789abcdef
+ifeq ($(DEV_REMOTE_MCP),1)
+DEV_API_EXPORTS := BASE_URL=$(DEV_URL) OAUTH_MCP_CLIENT_SECRET=$(DEV_MCP_CLIENT_SECRET) OAUTH_MCP_RESOURCE_URL=$(DEV_URL)/mcp
+endif
+
+# Serve mode reads only its own variables (never .env), so .env is not sourced.
+# There is no mcp/.air.toml: the air settings mirror api/.air.toml as flags.
+DEV_MCP_RUN := cd mcp && env \
+	TASKWONDO_API_URL=http://localhost:8080 \
+	TASKWONDO_MCP_RESOURCE_URL=$(DEV_URL)/mcp \
+	TASKWONDO_MCP_ISSUER=$(DEV_URL) \
+	TASKWONDO_MCP_CLIENT_SECRET=$(DEV_MCP_CLIENT_SECRET) \
+	air -build.cmd "go build -ldflags '-X main.version=dev' -o ./tmp/taskwondo-mcp ." \
+		-build.entrypoint ./tmp/taskwondo-mcp -build.args_bin serve \
+		-build.exclude_dir tmp -build.exclude_regex '_test\.go$$' -build.include_ext go \
+		-build.delay 1000 -build.send_interrupt true -build.kill_delay 11s -build.stop_on_error true \
+		-log.time false -log.main_only true -misc.clean_on_exit true
+
+dev: check-env check-air dev-services ## Start all services for development (API + Web + Worker; DEV_REMOTE_MCP=1 adds the remote MCP server)
 	@trap 'kill 0' EXIT; \
-	(set -a && . ./.env && set +a && export DISCORD_REDIRECT_URI=http://localhost:5173/auth/discord/callback && cd api && air) & \
+	(set -a && . ./.env && set +a && export DISCORD_REDIRECT_URI=http://localhost:5173/auth/discord/callback $(DEV_API_EXPORTS) && cd api && air) & \
 	(cd web && npm run dev -- --host) & \
 	(set -a && . ./.env && set +a && cd api && air -c .air-worker.toml) & \
+	$(if $(filter 1,$(DEV_REMOTE_MCP)),($(DEV_MCP_RUN)) &,) \
 	wait
 
 dev-stop: ## Stop dev services (including semantic-search profile)
@@ -177,14 +203,17 @@ dev-services: check-env ## Start PostgreSQL, MinIO, NATS, Mailpit and Ollama
 
 dev-db: dev-services ## Alias for dev-services (legacy)
 
-dev-api: check-env check-air dev-services ## Start API server with hot reload (air is installed by 'make setup')
-	set -a && . ./.env && set +a && export DISCORD_REDIRECT_URI=http://localhost:5173/auth/discord/callback && cd api && air
+dev-api: check-env check-air dev-services ## Start API server with hot reload (air is installed by 'make setup'; DEV_REMOTE_MCP=1 turns remote MCP on)
+	set -a && . ./.env && set +a && export DISCORD_REDIRECT_URI=http://localhost:5173/auth/discord/callback $(DEV_API_EXPORTS) && cd api && air
 
-dev-web: check-tools-web ## Start frontend dev server (Vite on :5173, proxies /api to :8080)
+dev-web: check-tools-web ## Start frontend dev server (Vite on :5173; proxies /api and OAuth discovery to :8080, /mcp to :8090)
 	cd web && npm run dev
 
 dev-worker: check-env check-air dev-services ## Start worker with hot reload (air is installed by 'make setup')
 	set -a && . ./.env && set +a && cd api && air -c .air-worker.toml
+
+dev-mcp: check-air ## Start the remote MCP server (serve mode, :8090) with hot reload; pair with DEV_REMOTE_MCP=1 make dev-api
+	$(DEV_MCP_RUN)
 
 # --- Docker ---
 
@@ -207,17 +236,20 @@ logs-api: ## Tail API logs
 	docker compose logs -f api
 
 GHCR_REPO := ghcr.io/marcoshack/taskwondo
-PUSH_IMAGES := api web worker
+PUSH_IMAGES := api web worker mcp
+# The mcp service sits behind the remote-mcp profile, which must be active for
+# Compose to build or push it.
+PUSH_COMPOSE := docker compose --profile remote-mcp
 
 push: check-toolchain ## Push images to GHCR (usage: RELEASE_VERSION=0.2.0 make push)
 	@echo ""
 	@if [ -z "$(RELEASE_VERSION)" ]; then \
 		printf "$(CYAN)## Pushing images as latest...$(RESET)\n"; \
-		IMAGE_TAG=latest docker compose build api web worker; \
-		IMAGE_TAG=latest docker compose push api web worker; \
+		IMAGE_TAG=latest MCP_VERSION=$(MCP_VERSION) $(PUSH_COMPOSE) build $(PUSH_IMAGES); \
+		IMAGE_TAG=latest $(PUSH_COMPOSE) push $(PUSH_IMAGES); \
 	else \
 		printf "$(CYAN)## Pushing images as $(RELEASE_VERSION) + latest...$(RESET)\n"; \
-		IMAGE_TAG=latest docker compose build api web worker; \
+		IMAGE_TAG=latest MCP_VERSION=$(MCP_VERSION) $(PUSH_COMPOSE) build $(PUSH_IMAGES); \
 		for img in $(PUSH_IMAGES); do \
 			docker tag $(GHCR_REPO)/$$img:latest $(GHCR_REPO)/$$img:$(RELEASE_VERSION); \
 			docker push $(GHCR_REPO)/$$img:$(RELEASE_VERSION); \
@@ -270,6 +302,11 @@ _release:
 	docker create --name taskwondo-worker-extract taskwondo-worker-builder true
 	docker cp taskwondo-worker-extract:/bin/taskwondo-worker build/release/taskwondo-server-$(VERSION)/bin/taskwondo-worker
 	docker rm taskwondo-worker-extract
+	@printf "$(CYAN)## Building remote MCP server binary (Docker)...$(RESET)\n"
+	docker build -f docker/Dockerfile.mcp --target builder --build-arg GOPROXY --build-arg VERSION=$(VERSION) -t taskwondo-mcp-builder mcp
+	docker create --name taskwondo-mcp-extract taskwondo-mcp-builder true
+	docker cp taskwondo-mcp-extract:/bin/taskwondo-mcp build/release/taskwondo-server-$(VERSION)/bin/taskwondo-mcp
+	docker rm taskwondo-mcp-extract
 	@printf "$(CYAN)## Building Web bundle (Docker)...$(RESET)\n"
 	docker build -f docker/Dockerfile.web --target builder -t taskwondo-web-builder .
 	docker create --name taskwondo-web-extract taskwondo-web-builder true
@@ -298,24 +335,30 @@ build-worker: check-tools-api ## Build the worker binary
 
 # --- MCP Server ---
 
+# The version every MCP binary reports in its User-Agent (taskwondo-mcp/<version>),
+# injected into main.version. RELEASE_VERSION when set, else dev-<commit>.
+MCP_VERSION ?= $(if $(RELEASE_VERSION),$(RELEASE_VERSION),dev-$(or $(shell git rev-parse --short HEAD 2>/dev/null),unknown))
+# Passed through GOFLAGS so mcp/Makefile's own `go build` lines pick it up.
+MCP_GOFLAGS := GOFLAGS="$$GOFLAGS -ldflags=-X=main.version=$(MCP_VERSION)"
+
 build-mcp: build-mcp-linux build-mcp-darwin build-mcp-windows build-mcpb ## Build all MCP artifacts (Linux + macOS + Windows + MCPB bundle)
 
 build-mcp-linux: check-tools-api ## Build the MCP server binary for Linux/amd64
 	@echo ""
 	@printf "$(CYAN)## Building MCP server for Linux/amd64...$(RESET)\n"
-	$(MAKE) -C mcp build-linux
+	$(MCP_GOFLAGS) $(MAKE) -C mcp build-linux
 	@printf "$(GREEN)## MCP server (Linux/amd64) built successfully$(RESET)\n"
 
 build-mcp-darwin: check-tools-api ## Build the MCP server binary for macOS/arm64
 	@echo ""
 	@printf "$(CYAN)## Building MCP server for macOS/arm64...$(RESET)\n"
-	$(MAKE) -C mcp build-darwin
+	$(MCP_GOFLAGS) $(MAKE) -C mcp build-darwin
 	@printf "$(GREEN)## MCP server (macOS/arm64) built successfully$(RESET)\n"
 
 build-mcp-windows: check-tools-api ## Build the MCP server binary for Windows/amd64
 	@echo ""
 	@printf "$(CYAN)## Building MCP server for Windows/amd64...$(RESET)\n"
-	$(MAKE) -C mcp build-windows
+	$(MCP_GOFLAGS) $(MAKE) -C mcp build-windows
 	@printf "$(GREEN)## MCP server (Windows/amd64) built successfully$(RESET)\n"
 
 # --- MCPB Bundle ---
@@ -323,7 +366,7 @@ build-mcp-windows: check-tools-api ## Build the MCP server binary for Windows/am
 build-mcpb: build-mcp-windows build-mcp-darwin ## Build the MCPB bundle for Claude Desktop, Windows + macOS (usage: RELEASE_VERSION=0.3.0 make build-mcpb)
 	@echo ""
 	@printf "$(CYAN)## Building MCPB bundle...$(RESET)\n"
-	$(MAKE) -C mcpb build VERSION=$(RELEASE_VERSION)
+	$(MCP_GOFLAGS) $(MAKE) -C mcpb build VERSION=$(RELEASE_VERSION)
 	@printf "$(GREEN)## MCPB bundle built successfully$(RESET)\n"
 
 # --- CI Linting ---

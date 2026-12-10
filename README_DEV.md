@@ -58,6 +58,7 @@ On macOS, use [Colima](https://github.com/abiosoft/colima) as a lightweight Dock
 ```bash
 make setup   # install the toolchain from mise.toml, generate .env (via install.sh), configure git hooks
 make dev     # starts Postgres + MinIO + NATS + Mailpit + Ollama + API (hot-reload) + Vite + Worker
+             # DEV_REMOTE_MCP=1 make dev also runs the remote MCP server (see below)
 ```
 
 `make setup` runs `./install.sh --manual-setup -y` automatically when `.env` is
@@ -65,6 +66,65 @@ missing. To regenerate `.env` from scratch, delete it and re-run `make setup`
 (or run `./install.sh --manual-setup -y` directly).
 
 It ends by offering to activate mise in your shell — see [Toolchain pins](#toolchain-pins).
+
+## OAuth and the remote MCP server in development
+
+The API's OAuth authorization server is on by default. Its issuer is `BASE_URL`, and
+OAuth clients require the issuer to be the URL they talk to, so for browser sign-in
+from a local MCP server set `BASE_URL=http://localhost:5173` in `.env` (the template's
+`http://localhost:3000` is the Docker web port) and point the client at
+`TASKWONDO_URL=http://localhost:5173`. Otherwise the MCP server falls back to the
+legacy sign-in, which is also worth testing.
+
+The Vite dev server proxies, in this order (Vite uses the first key that matches):
+
+| Path | Goes to |
+|---|---|
+| `/mcp` (exact) | remote MCP server, `localhost:8090` |
+| `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` (exact) | remote MCP server, `localhost:8090` |
+| `/.well-known/oauth-*` | API, `localhost:8080` (authorization-server metadata, API resource metadata) |
+| `/api` | API, `localhost:8080` |
+
+To run the remote MCP server (`taskwondo-mcp serve`, what Claude.ai and ChatGPT
+connectors talk to) alongside the rest:
+
+```bash
+DEV_REMOTE_MCP=1 make dev
+```
+
+That adds a fourth process, `taskwondo-mcp serve` under `air` on `:8090`, and starts the
+API with remote MCP on. Both sides get a fixed client secret,
+`e2e-remote-mcp-client-secret-0123456789abcdef` — the one the e2e stack uses, public in
+this repository, never for a real install — and the API runs with
+`BASE_URL=http://localhost:5173` and `OAUTH_MCP_RESOURCE_URL=http://localhost:5173/mcp`,
+so the issuer, the MCP resource and the consent page all live on the Vite URL. Without
+`DEV_REMOTE_MCP=1` nothing changes. `make dev-mcp` runs the MCP server on its own (pair
+it with `DEV_REMOTE_MCP=1 make dev-api`). The serve process never reads `.env`.
+
+A hosted connector can't reach `localhost`; exercise `/mcp` with `curl` or an MCP
+client on your machine, or through a tunnel whose public URL you set as `BASE_URL`.
+
+### Environment variables
+
+The API reads these (all optional; see `.env.template`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OAUTH_SERVER_ENABLED` | `true` | The OAuth authorization server on or off |
+| `OAUTH_RATE_LIMIT` / `OAUTH_RATE_BURST` | `120` / `30` | Per-IP limit on the token, revoke and registration endpoints |
+| `OAUTH_REGISTER_RATE_LIMIT` / `OAUTH_REGISTER_RATE_BURST` | `10` / `5` | Stricter per-IP limit on dynamic client registration |
+| `OAUTH_MCP_CLIENT_SECRET` | unset | The remote MCP server's client secret; set means remote MCP is on |
+| `OAUTH_MCP_CLIENT_SECRET_PREVIOUS` | unset | Also accepted while rotating the secret |
+| `OAUTH_MCP_RESOURCE_URL` | `<BASE_URL>/mcp` | The MCP resource; must equal the container's `TASKWONDO_MCP_RESOURCE_URL` |
+| `OAUTH_EXCHANGE_RATE_LIMIT` / `_BURST` | `120` / `30` | Successful token exchanges per minute per connector grant |
+| `OAUTH_EXCHANGE_FAILURE_LIMIT` / `_BURST` | `600` / `100` | Refused token exchanges per minute, server-wide |
+| `TRUSTED_PROXIES` | loopback and private ranges | CIDRs whose `X-Forwarded-For` the API believes for client IPs |
+
+`taskwondo-mcp serve` reads only its own variables: `TASKWONDO_API_URL`,
+`TASKWONDO_MCP_RESOURCE_URL`, `TASKWONDO_MCP_ISSUER`, `TASKWONDO_MCP_CLIENT_SECRET`
+(required, or it refuses to start), `TASKWONDO_MCP_ADDR` (`:8090`),
+`TASKWONDO_MCP_RATE_LIMIT` / `_BURST` (`300` / `60`), `TASKWONDO_MCP_TRUSTED_PROXIES`
+(`172.16.0.0/12`) and `TASKWONDO_MCP_MAX_ATTACHMENT_BYTES` (`10485760`).
 
 ## Running Tests
 
