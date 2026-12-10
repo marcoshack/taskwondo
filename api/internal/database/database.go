@@ -81,3 +81,24 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 
 	return nil
 }
+
+// MigrateTo migrates the schema up or down to exactly the given version. It is
+// meant for tests that exercise a migration's up and down steps.
+func MigrateTo(_ context.Context, db *sql.DB, version uint) error {
+	source, err := iofs.New(migrationsFS, "migrations")
+	if err != nil {
+		return fmt.Errorf("creating migration source: %w", err)
+	}
+	driver, err := postgres.WithInstance(db, &postgres.Config{})
+	if err != nil {
+		return fmt.Errorf("creating migration driver: %w", err)
+	}
+	m, err := migrate.NewWithInstance("iofs", source, "postgres", driver)
+	if err != nil {
+		return fmt.Errorf("creating migrator: %w", err)
+	}
+	if err := m.Migrate(version); err != nil && err != migrate.ErrNoChange {
+		return fmt.Errorf("migrating to %d: %w", version, err)
+	}
+	return nil
+}
