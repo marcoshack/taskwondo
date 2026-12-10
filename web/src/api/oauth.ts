@@ -22,6 +22,12 @@ export interface ConsentInfo {
 export interface ConsentRedirect {
   redirect_error: string
   redirect_to: string
+  /** Whether the client is one of Taskwondo's own apps. */
+  first_party?: boolean
+  /** Whether `redirect_to` points at the user's own machine. */
+  loopback?: boolean
+  /** Host (and port, if any) of `redirect_to`, as the server parsed it. */
+  redirect_host?: string
 }
 
 export type ConsentInfoResponse = ConsentInfo | ConsentRedirect
@@ -35,9 +41,23 @@ export async function getConsentInfo(params: AuthorizeParams): Promise<ConsentIn
   return res.data.data
 }
 
-/** Records the user's decision; returns the URL to send the browser to. */
-export async function submitConsent(params: AuthorizeParams, decision: AuthorizeDecision): Promise<string> {
-  const res = await api.post<{ data: { redirect_to: string } }>('/oauth/authorize', { ...params, decision })
+/**
+ * Records the user's decision; returns the URL to send the browser to.
+ *
+ * `userId` is the account the page showed. If this tab's session now belongs
+ * to someone else (a sign-in in another tab), the server refuses with
+ * `oauth_account_changed` rather than granting the other account.
+ */
+export async function submitConsent(
+  params: AuthorizeParams,
+  decision: AuthorizeDecision,
+  userId: string,
+): Promise<string> {
+  const res = await api.post<{ data: { redirect_to: string } }>('/oauth/authorize', {
+    ...params,
+    decision,
+    user_id: userId,
+  })
   return res.data.data.redirect_to
 }
 

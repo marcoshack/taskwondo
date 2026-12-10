@@ -13,11 +13,13 @@ import { test, expect } from '@playwright/test';
 import type { APIRequestContext } from '@playwright/test';
 import { randomUUID } from 'crypto';
 import * as api from '../../lib/api';
+import { getAdminToken } from '../../lib/fixtures';
 import {
   ACCESS_TOKEN_RE,
   ACCESS_TOKEN_TYPE,
   BASE_URL,
   CONNECTED_APPS_PATH,
+  FIRST_PARTY_CLIENT_ID,
   ISSUER,
   MCP_RESOURCE,
   MCP_URL,
@@ -32,8 +34,10 @@ import {
   createUserAPIKey,
   deactivateOAuthTestUser,
   exchange,
+  loopbackRedirectUri,
   parseBearerChallenge,
   registerConnector,
+  revokeGrantsFor,
   signInPage,
   signInWithBrowser,
 } from '../../lib/oauth';
@@ -222,7 +226,7 @@ test.describe('Remote MCP server', () => {
     expect(inline).toContain(marker);
   });
 
-  test('malformed bearers and API keys are 401 at /mcp without an exchange', async ({ request }) => {
+  test('malformed, foreign and unknown bearers are 401 at /mcp with the invalid_token challenge', async ({ request }) => {
     // No Authorization at all: the challenge without error=.
     const anon = await new McpClient(request, null, BROWSER_ORIGIN).initialize();
     expect(anon.status).toBe(401);
@@ -339,5 +343,55 @@ test.describe('Remote MCP server', () => {
     });
     expect(refreshed.status()).toBe(400);
     expect((await refreshed.json()).error).toBe('invalid_grant');
+  });
+});
+
+// An instance admin's power stays in the web app: a token a connector holds
+// (and every token exchanged from one) acts with a regular user's role, so the
+// admin bypass of project membership does not apply. Taskwondo's own app keeps
+// the admin's role, as a `twk_` key does.
+test.describe('Remote MCP and instance admins', () => {
+  test("an admin's connector cannot read a project the admin is not a member of", async ({ page, request }) => {
+    const adminToken = getAdminToken();
+    // The file's project belongs to `user`; the admin is not a member.
+    const projectPath = `/api/v1/default/projects/${project.key}`;
+
+    // The admin's web session reads it through the admin bypass.
+    const viaWeb = await call(request, 'GET', projectPath, adminToken);
+    expect(viaWeb.status).toBe(200);
+
+    await signInPage(page, adminToken);
+    const adminRedirect = connectorRedirectUri();
+    const adminConnector = await registerConnector(request, `E2E Admin Connector ${randomUUID().slice(0, 6)}`, adminRedirect);
+    try {
+      const connectorTokens = await signInWithBrowser(page, request, {
+        clientId: adminConnector.client_id,
+        redirectUri: adminRedirect,
+      });
+
+      // Through /mcp, the way the connector really uses it.
+      const mcp = new McpClient(request, connectorTokens.access_token);
+      await mcp.initialize();
+      const listed = await mcp.callTool('list_projects');
+      expect(listed.status, listed.text).toBe(200);
+      expect(listed.rpc?.result?.isError ?? false, listed.text).toBe(false);
+      expect(JSON.stringify(listed.rpc?.result?.content ?? [])).not.toContain(project.key);
+
+      // And with the API token the container exchanges it for.
+      const exchanged = await exchange(request, connectorTokens.access_token);
+      expect(exchanged.status, JSON.stringify(exchanged.body)).toBe(200);
+      const viaConnector = await call(request, 'GET', projectPath, exchanged.body.access_token);
+      expect([403, 404]).toContain(viaConnector.status);
+
+      // Taskwondo's own app keeps the admin's role.
+      const firstParty = await signInWithBrowser(page, request, {
+        clientId: FIRST_PARTY_CLIENT_ID,
+        redirectUri: loopbackRedirectUri(),
+      });
+      const viaFirstParty = await call(request, 'GET', projectPath, firstParty.access_token);
+      expect(viaFirstParty.status).toBe(200);
+    } finally {
+      await revokeGrantsFor(request, adminToken, [adminConnector.client_id, FIRST_PARTY_CLIENT_ID]);
+    }
   });
 });

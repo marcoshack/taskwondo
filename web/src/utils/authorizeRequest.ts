@@ -51,3 +51,23 @@ export function readAuthorizeRequest(search: URLSearchParams): AuthorizeRequest 
 export function isIncompleteRequest(params: AuthorizeParams): boolean {
   return !params.client_id || !params.redirect_uri
 }
+
+/** What the server says about the client behind a step-2 error redirect. */
+export interface ErrorRedirectClient {
+  first_party?: boolean
+  loopback?: boolean
+}
+
+/**
+ * Whether the page may follow a step-2 error redirect without asking.
+ *
+ * A first-party app, or any app listening on the user's own machine, gets the
+ * error back automatically: the user just started signing in there. A
+ * self-registered connector's redirect is an arbitrary site, so sending the
+ * browser there unprompted would let anyone who registers a client use this
+ * server as an open redirector (RFC 9700, section 4.11.2). The user clicks to
+ * go back instead. Missing fields (an older server) count as "no".
+ */
+export function followsErrorRedirectAutomatically(client: ErrorRedirectClient): boolean {
+  return client.first_party === true || client.loopback === true
+}

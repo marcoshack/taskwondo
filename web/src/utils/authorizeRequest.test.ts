@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { isIncompleteRequest, readAuthorizeRequest } from './authorizeRequest'
+import { followsErrorRedirectAutomatically, isIncompleteRequest, readAuthorizeRequest } from './authorizeRequest'
 
 describe('readAuthorizeRequest', () => {
   it('keeps the known parameters verbatim and drops the rest', () => {
@@ -43,5 +43,21 @@ describe('isIncompleteRequest', () => {
     expect(isIncompleteRequest({ redirect_uri: 'b' })).toBe(true)
     expect(isIncompleteRequest({ client_id: 'a', redirect_uri: '' })).toBe(true)
     expect(isIncompleteRequest({ client_id: 'a', redirect_uri: 'b' })).toBe(false)
+  })
+})
+
+describe('followsErrorRedirectAutomatically', () => {
+  it('follows for first-party apps and loopback redirects', () => {
+    expect(followsErrorRedirectAutomatically({ first_party: true, loopback: false })).toBe(true)
+    expect(followsErrorRedirectAutomatically({ first_party: false, loopback: true })).toBe(true)
+    expect(followsErrorRedirectAutomatically({ first_party: true, loopback: true })).toBe(true)
+  })
+
+  it('asks first for a connector redirecting off-site', () => {
+    expect(followsErrorRedirectAutomatically({ first_party: false, loopback: false })).toBe(false)
+  })
+
+  it('asks first when the server does not say', () => {
+    expect(followsErrorRedirectAutomatically({})).toBe(false)
   })
 })

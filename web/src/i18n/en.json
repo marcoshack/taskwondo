@@ -68,6 +68,7 @@
   "errors.oauth_route_barred": "Apps signed in through the browser can't do this. Use the web app instead.",
   "errors.oauth_password_change_required": "Change your password before allowing apps to access your account.",
   "errors.oauth_account_disabled": "This account is disabled, so it can't allow apps to access it.",
+  "errors.oauth_account_changed": "You signed in as a different account in another tab. Reload this page to continue.",
   "errors.requires_web_session": "This can only be done while signed in to the web app, not with an API key.",
 
   "brand.name": "Taskwondo",
@@ -1277,6 +1278,10 @@
   "oauthAuthorize.loadError": "Couldn't load this sign-in request. Start signing in again from the app.",
   "oauthAuthorize.submitError": "Couldn't record your choice. Please try again.",
   "oauthAuthorize.badRedirect": "The server answered with an address that is not a web address, so you were not sent there.",
+  "oauthAuthorize.connectorRequestError": "<host/> sent a sign-in request this server can't accept, so it was stopped here. You can go back to <host/> to let it know, or just close this page.",
+  "oauthAuthorize.errorCode": "Error code: {{code}}",
+  "oauthAuthorize.returnToHost": "Return to {{host}}",
+  "oauthAuthorize.reload": "Reload page",
 
   "inbox.title": "Inbox",
   "inbox.empty": "Your inbox is empty",
