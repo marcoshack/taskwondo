@@ -107,7 +107,7 @@ test.describe('Connector registration', () => {
       // A zero-width space in the host.
       'https://exa\u200bmple.com/callback',
       // Userinfo can make the visible host lie.
-      'https://claude.ai@evil.example.com/callback',
+      'https://connector.example@evil.example.com/callback',
       // A fragment.
       'https://connector.example.com/callback#frag',
       // A trailing dot.
