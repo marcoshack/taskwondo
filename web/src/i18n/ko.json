@@ -395,6 +395,7 @@
   "errors.oauth_session_not_found": "이 기기는 이미 로그아웃되었습니다.",
   "errors.oauth_route_barred": "브라우저로 로그인한 앱은 이 작업을 할 수 없습니다. 웹 앱을 사용하세요.",
   "errors.oauth_password_change_required": "앱이 계정에 접근하도록 허용하기 전에 비밀번호를 변경하세요.",
+  "errors.oauth_account_disabled": "이 계정은 비활성화되어 있어 앱에 접근 권한을 줄 수 없습니다.",
   "errors.requires_web_session": "이 작업은 웹 앱에 로그인한 상태에서만 할 수 있으며, API 키로는 할 수 없습니다.",
   "errors.namespace_limit_reached": "네임스페이스 소유 제한에 도달했습니다. 관리자에게 연락하여 제한을 늘려주세요.",
   "errors.namespace_slug_in_use": "네임스페이스 슬러그 \"{{slug}}\"은(는) 이미 사용 중입니다.",

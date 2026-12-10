@@ -395,6 +395,7 @@
   "errors.oauth_session_not_found": "تم تسجيل خروج هذا الجهاز بالفعل.",
   "errors.oauth_route_barred": "لا يمكن للتطبيقات التي سجّلت الدخول عبر المتصفح تنفيذ هذا. استخدم تطبيق الويب بدلًا من ذلك.",
   "errors.oauth_password_change_required": "غيّر كلمة المرور قبل السماح للتطبيقات بالوصول إلى حسابك.",
+  "errors.oauth_account_disabled": "هذا الحساب معطّل، لذا لا يمكنه منح التطبيقات حق الوصول.",
   "errors.requires_web_session": "لا يمكن تنفيذ هذا إلا أثناء تسجيل الدخول إلى تطبيق الويب، وليس باستخدام مفتاح API.",
   "errors.namespace_limit_reached": "تم الوصول إلى حد ملكية مساحات الأسماء. تواصل مع المسؤول لزيادة الحد.",
   "errors.namespace_slug_in_use": "معرف مساحة الأسماء \"{{slug}}\" مستخدم بالفعل.",

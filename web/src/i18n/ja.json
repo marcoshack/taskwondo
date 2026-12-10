@@ -395,6 +395,7 @@
   "errors.oauth_session_not_found": "このデバイスはすでにサインアウトしています。",
   "errors.oauth_route_barred": "ブラウザーでサインインしたアプリはこの操作を実行できません。Webアプリを使用してください。",
   "errors.oauth_password_change_required": "アプリにアカウントへのアクセスを許可する前に、パスワードを変更してください。",
+  "errors.oauth_account_disabled": "このアカウントは無効になっているため、アプリにアクセスを許可できません。",
   "errors.requires_web_session": "この操作はWebアプリにサインインしている場合のみ可能です。APIキーでは実行できません。",
   "errors.namespace_limit_reached": "名前空間の所有制限に達しました。管理者に連絡して制限を引き上げてください。",
   "errors.namespace_slug_in_use": "名前空間スラッグ「{{slug}}」は既に使用されています。",

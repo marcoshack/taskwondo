@@ -67,6 +67,7 @@
   "errors.oauth_session_not_found": "This device is already signed out.",
   "errors.oauth_route_barred": "Apps signed in through the browser can't do this. Use the web app instead.",
   "errors.oauth_password_change_required": "Change your password before allowing apps to access your account.",
+  "errors.oauth_account_disabled": "This account is disabled, so it can't allow apps to access it.",
   "errors.requires_web_session": "This can only be done while signed in to the web app, not with an API key.",
 
   "brand.name": "Taskwondo",

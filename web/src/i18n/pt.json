@@ -395,6 +395,7 @@
   "errors.oauth_session_not_found": "Este dispositivo já foi desconectado.",
   "errors.oauth_route_barred": "Aplicativos conectados pelo navegador não podem fazer isso. Use o aplicativo web.",
   "errors.oauth_password_change_required": "Altere sua senha antes de permitir que aplicativos acessem sua conta.",
+  "errors.oauth_account_disabled": "Esta conta está desativada, por isso não pode dar acesso a aplicativos.",
   "errors.requires_web_session": "Isto só pode ser feito com uma sessão no aplicativo web, não com uma chave de API.",
   "errors.namespace_limit_reached": "Limite de propriedade de namespaces atingido. Entre em contato com um administrador para aumentar seu limite.",
   "errors.namespace_slug_in_use": "O identificador de namespace \"{{slug}}\" já está em uso.",

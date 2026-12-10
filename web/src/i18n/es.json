@@ -395,6 +395,7 @@
   "errors.oauth_session_not_found": "Este dispositivo ya cerró la sesión.",
   "errors.oauth_route_barred": "Las aplicaciones conectadas desde el navegador no pueden hacer esto. Usa la aplicación web.",
   "errors.oauth_password_change_required": "Cambia tu contraseña antes de permitir que las aplicaciones accedan a tu cuenta.",
+  "errors.oauth_account_disabled": "Esta cuenta está desactivada, así que no puede dar acceso a aplicaciones.",
   "errors.requires_web_session": "Esto solo se puede hacer con una sesión en la aplicación web, no con una clave de API.",
   "errors.namespace_limit_reached": "Límite de propiedad de namespaces alcanzado. Contacte a un administrador para aumentar su límite.",
   "errors.namespace_slug_in_use": "El identificador de namespace \"{{slug}}\" ya está en uso.",

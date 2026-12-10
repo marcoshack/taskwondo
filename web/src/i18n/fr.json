@@ -395,6 +395,7 @@
   "errors.oauth_session_not_found": "Cet appareil est déjà déconnecté.",
   "errors.oauth_route_barred": "Les applications connectées par le navigateur ne peuvent pas faire cela. Utilisez l'application web.",
   "errors.oauth_password_change_required": "Changez votre mot de passe avant d'autoriser des applications à accéder à votre compte.",
+  "errors.oauth_account_disabled": "Ce compte est désactivé : il ne peut pas autoriser d'applications.",
   "errors.requires_web_session": "Cette action n'est possible que depuis une session de l'application web, pas avec une clé API.",
   "errors.namespace_limit_reached": "Limite de propriété de namespaces atteinte. Contactez un administrateur pour augmenter votre limite.",
   "errors.namespace_slug_in_use": "Le slug de namespace \"{{slug}}\" est déjà utilisé.",

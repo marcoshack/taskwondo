@@ -395,6 +395,7 @@
   "errors.oauth_session_not_found": "Dieses Gerät ist bereits abgemeldet.",
   "errors.oauth_route_barred": "Über den Browser angemeldete Apps dürfen das nicht. Verwende stattdessen die Web-App.",
   "errors.oauth_password_change_required": "Ändere dein Passwort, bevor du Apps Zugriff auf dein Konto gewährst.",
+  "errors.oauth_account_disabled": "Dieses Konto ist deaktiviert und kann Apps keinen Zugriff gewähren.",
   "errors.requires_web_session": "Das ist nur mit einer Sitzung in der Web-App möglich, nicht mit einem API-Schlüssel.",
   "errors.namespace_limit_reached": "Namespace-Eigentumslimit erreicht. Kontaktieren Sie einen Administrator, um Ihr Limit zu erhöhen.",
   "errors.namespace_slug_in_use": "Der Namespace-Slug \"{{slug}}\" wird bereits verwendet.",
