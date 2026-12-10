@@ -292,15 +292,16 @@ The stdio and serve modes share every tool handler, so the refactor is the bulk 
     profiles: ["remote-mcp"]
     environment:
       - TASKWONDO_API_URL=http://api:8080
-      - TASKWONDO_MCP_RESOURCE_URL=${BASE_URL:?required}/mcp
-      - TASKWONDO_MCP_ISSUER=${BASE_URL:?required}
-      - TASKWONDO_MCP_CLIENT_SECRET=${OAUTH_MCP_CLIENT_SECRET:?required when the remote-mcp profile is on}
+      - TASKWONDO_MCP_RESOURCE_URL=${BASE_URL:-}/mcp
+      - TASKWONDO_MCP_ISSUER=${BASE_URL:-}
+      - TASKWONDO_MCP_CLIENT_SECRET=${OAUTH_MCP_CLIENT_SECRET:-}
     depends_on:
       api:
         condition: service_healthy
     restart: unless-stopped
 ```
 
+- **No `${VAR:?}` guards**: Compose interpolates services in inactive profiles too, so a guard would break `docker compose up` on every install that leaves the profile off. The container's own startup validation refuses an empty secret or a resource URL that isn't an absolute URL.
 - **The container never loads `.env`.** It receives exactly the variables above, interpolated by Compose, so it never holds `JWT_SECRET`, database or storage credentials. Its only secret is its own.
 - **The `api` service** gets `OAUTH_MCP_CLIENT_SECRET` and `OAUTH_MCP_CLIENT_SECRET_PREVIOUS` from `.env` as it gets everything else. An install without the profile simply leaves them unset.
 - **`install.sh`** asks "Enable the remote MCP server for Claude.ai, ChatGPT and other hosted AI assistants? (needs a public HTTPS URL)", and on yes writes `OAUTH_MCP_CLIENT_SECRET=$(openssl rand -hex 32)` and `COMPOSE_PROFILES=remote-mcp` to `.env`. On no, nothing is written.
