@@ -621,13 +621,29 @@ func (r *OAuthServerRepository) DeleteDeadGrants(ctx context.Context) (int64, er
 }
 
 // DeleteUnusedDynamicClients deletes dynamically registered clients that have
-// no grant and were registered more than 7 days ago.
+// no grant and were registered more than 24 hours ago (service.
+// PendingDynamicClientTTL): never consented to, or every grant long gone.
 func (r *OAuthServerRepository) DeleteUnusedDynamicClients(ctx context.Context) (int64, error) {
 	return r.execCount(ctx, "oauth dynamic clients",
 		`DELETE FROM oauth_clients c
 		 WHERE c.first_party = false AND c.id LIKE 'tc\_%'
-		   AND c.created_at < now() - interval '7 days'
+		   AND c.created_at < now() - interval '24 hours'
 		   AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = c.id)`)
+}
+
+// CountPendingDynamicClients counts dynamically registered clients created
+// after createdAfter that have no grant.
+func (r *OAuthServerRepository) CountPendingDynamicClients(ctx context.Context, createdAfter time.Time) (int, error) {
+	var n int
+	err := r.db.QueryRowContext(ctx,
+		`SELECT count(*) FROM oauth_clients c
+		 WHERE c.first_party = false AND c.id LIKE 'tc\_%'
+		   AND c.created_at > $1
+		   AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = c.id)`, createdAfter).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("counting pending oauth clients: %w", err)
+	}
+	return n, nil
 }
 
 func (r *OAuthServerRepository) execCount(ctx context.Context, what, query string) (int64, error) {

@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,6 +101,28 @@ func (m *memOAuthRepo) CreateClient(_ context.Context, c *model.OAuthClient) err
 		m.clients[c.ID] = &cp
 		return nil
 	})
+}
+
+func (m *memOAuthRepo) CountPendingDynamicClients(_ context.Context, createdAfter time.Time) (int, error) {
+	n := 0
+	err := m.locked(func(tx *memTx) error {
+		for _, c := range m.clients {
+			if c.FirstParty || !strings.HasPrefix(c.ID, model.OAuthDynamicClientPrefix) || !c.CreatedAt.After(createdAfter) {
+				continue
+			}
+			granted := false
+			for _, g := range m.grants {
+				if g.ClientID == c.ID {
+					granted = true
+				}
+			}
+			if !granted {
+				n++
+			}
+		}
+		return nil
+	})
+	return n, err
 }
 
 func (m *memOAuthRepo) UpsertLiveGrant(_ context.Context, g *model.OAuthGrant) (*model.OAuthGrant, error) {

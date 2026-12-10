@@ -339,6 +339,7 @@ func main() {
 		ExchangeRateBurst:    cfg.OAuth.ExchangeRateBurst,
 		ExchangeFailureLimit: cfg.OAuth.ExchangeFailureLimit,
 		ExchangeFailureBurst: cfg.OAuth.ExchangeFailureBurst,
+		RegisterMaxPending:   cfg.OAuth.RegisterMaxPending,
 	})
 	// Credential resets sign the user out of every connected app.
 	authService.SetOAuthRevoker(oauthService)

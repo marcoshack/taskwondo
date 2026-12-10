@@ -134,6 +134,54 @@ func TestOAuthRegisterRedirectRules(t *testing.T) {
 	}
 }
 
+// A client's redirect URIs total at most 4096 bytes.
+func TestOAuthRegisterRedirectBytes(t *testing.T) {
+	e := newOAuthEnv(t, withRemoteMCP())
+	uri := func(i int) string { return "https://connector.example.com/" + strings.Repeat(string(rune('a'+i)), 1500) }
+	w := e.register(map[string]any{"redirect_uris": []string{uri(0), uri(1), uri(2)}})
+	if c, d := oauthError(t, w); w.Code != 400 || c != "invalid_redirect_uri" || !strings.Contains(d, "4096") {
+		t.Fatalf("over 4096 bytes: %d %s", w.Code, w.Body.String())
+	}
+	// Duplicates count once.
+	if w := e.register(map[string]any{"redirect_uris": []string{uri(0), uri(1), uri(0), uri(1)}}); w.Code != 201 {
+		t.Fatalf("under 4096 bytes: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// Never-consented dynamic clients are capped globally; a consent or the
+// passing of their 24 hours frees room.
+func TestOAuthRegisterPendingCap(t *testing.T) {
+	e := newOAuthEnv(t, withRemoteMCP(), withRegisterMaxPending(2))
+	first := e.registerConnector("One")
+	e.registerConnector("Two")
+	w := e.register(map[string]any{"client_name": "Three", "redirect_uris": []string{testConnectorCB}})
+	if c, _ := oauthError(t, w); w.Code != 503 || c != "temporarily_unavailable" || w.Header().Get("Retry-After") == "" ||
+		w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("over the cap: %d %s %v", w.Code, w.Body.String(), w.Header())
+	}
+	if n := len(e.repo.clients); n != 4 { // two first-party + two dynamic
+		t.Fatalf("refused registration stored a client: %d clients", n)
+	}
+	// A consented client no longer counts.
+	e.authorizeFor(first, testConnectorCB)
+	e.registerConnector("Three")
+	if w := e.register(map[string]any{"redirect_uris": []string{testConnectorCB}}); w.Code != 503 {
+		t.Fatalf("cap after one consent: %d", w.Code)
+	}
+	// Past 24 hours they are cleanup's, not the cap's.
+	e.advance(24*time.Hour + time.Second)
+	e.registerConnector("Four")
+}
+
+func TestOAuthRegisterCountFailureIsRetryable(t *testing.T) {
+	e := newOAuthEnv(t, withRemoteMCP())
+	e.repo.fail = errors.New("db down")
+	w := e.register(map[string]any{"redirect_uris": []string{testConnectorCB}})
+	if c, _ := oauthError(t, w); w.Code != 503 || c != "temporarily_unavailable" {
+		t.Fatalf("storage failure: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestOAuthRegisterNames(t *testing.T) {
 	e := newOAuthEnv(t, withRemoteMCP())
 	brand, _ := json.Marshal("Acme Tasks")

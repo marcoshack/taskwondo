@@ -22,6 +22,7 @@ const (
 	DefaultOAuthRateBurst            = 30
 	DefaultOAuthRegisterRateLimit    = 10
 	DefaultOAuthRegisterRateBurst    = 5
+	DefaultOAuthRegisterMaxPending   = 10000
 	DefaultOAuthExchangeRateLimit    = 120
 	DefaultOAuthExchangeRateBurst    = 30
 	DefaultOAuthExchangeFailureRate  = 600
@@ -41,6 +42,9 @@ type OAuthConfig struct {
 	RateBurst         int
 	RegisterRateLimit int
 	RegisterRateBurst int
+	// RegisterMaxPending caps the live never-consented dynamic clients
+	// (OAUTH_REGISTER_MAX_PENDING); beyond it registration answers 503.
+	RegisterMaxPending int
 
 	// ClientSecrets holds the valid taskwondo-mcp-remote secrets: the current
 	// one and, mid-rotation, the previous one. Empty means remote MCP is off.
@@ -98,6 +102,7 @@ func loadOAuth(baseURL string, getenv func(string) string) OAuthConfig {
 		RateBurst:            positiveInt(getenv, "OAUTH_RATE_BURST", DefaultOAuthRateBurst),
 		RegisterRateLimit:    positiveInt(getenv, "OAUTH_REGISTER_RATE_LIMIT", DefaultOAuthRegisterRateLimit),
 		RegisterRateBurst:    positiveInt(getenv, "OAUTH_REGISTER_RATE_BURST", DefaultOAuthRegisterRateBurst),
+		RegisterMaxPending:   positiveInt(getenv, "OAUTH_REGISTER_MAX_PENDING", DefaultOAuthRegisterMaxPending),
 		ExchangeRateLimit:    positiveInt(getenv, "OAUTH_EXCHANGE_RATE_LIMIT", DefaultOAuthExchangeRateLimit),
 		ExchangeRateBurst:    positiveInt(getenv, "OAUTH_EXCHANGE_RATE_BURST", DefaultOAuthExchangeRateBurst),
 		ExchangeFailureLimit: positiveInt(getenv, "OAUTH_EXCHANGE_FAILURE_LIMIT", DefaultOAuthExchangeFailureRate),

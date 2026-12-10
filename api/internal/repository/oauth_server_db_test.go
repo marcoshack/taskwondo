@@ -701,7 +701,8 @@ func TestDBOAuthCleanup(t *testing.T) {
 	tok := f.signIn()
 	conn := f.connectorToken(f.user)
 	_ = conn
-	// An unused dynamic client, registered 8 days ago.
+	// A never-consented dynamic client, registered 25 hours ago, and one
+	// registered 23 hours ago that cleanup keeps.
 	unused, err := f.svc.Register(ctx, service.RegisterRequest{RedirectURIs: []string{"https://x.example.com/cb"}}, "")
 	if err != nil {
 		t.Fatalf("register: %v", err)
@@ -712,7 +713,17 @@ func TestDBOAuthCleanup(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	mustExec(`UPDATE oauth_clients SET created_at = now() - interval '8 days' WHERE id = $1`, unused.ID)
+	fresh, err := f.svc.Register(ctx, service.RegisterRequest{RedirectURIs: []string{"https://y.example.com/cb"}}, "")
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	mustExec(`UPDATE oauth_clients SET created_at = now() - interval '25 hours' WHERE id = $1`, unused.ID)
+	mustExec(`UPDATE oauth_clients SET created_at = now() - interval '23 hours' WHERE id = $1`, fresh.ID)
+	// Only the fresh one counts toward the registration cap (the connector
+	// has a grant, the old one is past its 24 hours).
+	if n, err := f.repo.CountPendingDynamicClients(ctx, time.Now().Add(-service.PendingDynamicClientTTL)); err != nil || n != 1 {
+		t.Fatalf("pending clients: %d %v", n, err)
+	}
 	// Age everything of the first-party session: tokens and codes expired two
 	// days ago, the session revoked 31 days ago.
 	mustExec(`UPDATE oauth_tokens SET expires_at = now() - interval '2 days'
@@ -738,9 +749,10 @@ func TestDBOAuthCleanup(t *testing.T) {
 	if n, err := f.repo.DeleteUnusedDynamicClients(ctx); err != nil || n != 1 {
 		t.Fatalf("delete clients: %d %v", n, err)
 	}
-	// The connector (with a live grant) and first-party clients remain.
-	if n := f.count(`SELECT count(*) FROM oauth_clients`); n != 3 {
-		t.Fatalf("clients left = %d, want 3", n)
+	// The connector (with a live grant), the fresh client and the first-party
+	// clients remain.
+	if n := f.count(`SELECT count(*) FROM oauth_clients`); n != 4 {
+		t.Fatalf("clients left = %d, want 4", n)
 	}
 	if n := f.count(`SELECT count(*) FROM oauth_grants`); n != 1 {
 		t.Fatalf("grants left = %d, want 1 (the connector's)", n)

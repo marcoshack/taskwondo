@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/rs/zerolog/log"
@@ -12,7 +13,17 @@ import (
 	"github.com/marcoshack/taskwondo/internal/oauthurl"
 )
 
-const maxRegisteredRedirectURIs = 10
+// Registration bounds. A never-consented dynamic client lives
+// PendingDynamicClientTTL (the cleanup worker deletes it after that), at most
+// DefaultRegisterMaxPending of them at once (OAUTH_REGISTER_MAX_PENDING), and
+// a client's redirect URIs total at most maxRegisteredRedirectBytes.
+const (
+	maxRegisteredRedirectURIs  = 10
+	maxRegisteredRedirectBytes = 4096
+	PendingDynamicClientTTL    = 24 * time.Hour
+	DefaultRegisterMaxPending  = 10000
+	registerFullRetryAfter     = 600
+)
 
 // RegisterRequest is an RFC 7591 registration body; other fields are ignored.
 type RegisterRequest struct {
@@ -28,6 +39,7 @@ func (s *OAuthServerService) Register(ctx context.Context, req RegisterRequest, 
 	}
 	seen := map[string]bool{}
 	var uris []string
+	total := 0
 	for _, raw := range req.RedirectURIs {
 		ru, err := oauthurl.ParseRedirectURI(raw)
 		if err != nil {
@@ -39,7 +51,24 @@ func (s *OAuthServerService) Register(ctx context.Context, req RegisterRequest, 
 		if !seen[raw] {
 			seen[raw] = true
 			uris = append(uris, raw)
+			total += len(raw)
 		}
+	}
+	if total > maxRegisteredRedirectBytes {
+		return nil, oauthErr(400, "invalid_redirect_uri", "redirect_uris may total at most 4096 bytes")
+	}
+
+	// A global cap on clients nobody has consented to yet, so a flood of
+	// registrations from many addresses cannot grow the table without
+	// bound. The count and the insert are not atomic: the cap is a bound,
+	// not an exact limit.
+	pending, err := s.repo.CountPendingDynamicClients(ctx, s.now().Add(-PendingDynamicClientTTL))
+	if err != nil {
+		return nil, storageErr("counting pending oauth clients", err)
+	}
+	if pending >= s.registerMaxPending() {
+		log.Ctx(ctx).Warn().Int("pending", pending).Msg("oauth: registration refused, too many never-consented clients")
+		return nil, &OAuthError{Status: 503, Code: "temporarily_unavailable", RetryAfter: registerFullRetryAfter}
 	}
 
 	id, err := randomHex(16)
@@ -65,6 +94,13 @@ func (s *OAuthServerService) Register(ctx context.Context, req RegisterRequest, 
 		return nil, storageErr("registering oauth client", err)
 	}
 	return client, nil
+}
+
+func (s *OAuthServerService) registerMaxPending() int {
+	if s.cfg.RegisterMaxPending > 0 {
+		return s.cfg.RegisterMaxPending
+	}
+	return DefaultRegisterMaxPending
 }
 
 // SanitizeClientName strips Unicode control and format characters (bidi

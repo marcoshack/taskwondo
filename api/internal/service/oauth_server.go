@@ -55,6 +55,9 @@ type OAuthServerTx = interface {
 type OAuthServerRepository interface {
 	GetClient(ctx context.Context, id string) (*model.OAuthClient, error)
 	CreateClient(ctx context.Context, c *model.OAuthClient) error
+	// CountPendingDynamicClients counts the dynamic clients registered after
+	// createdAfter that have no grant (never consented to).
+	CountPendingDynamicClients(ctx context.Context, createdAfter time.Time) (int, error)
 	UpsertLiveGrant(ctx context.Context, g *model.OAuthGrant) (*model.OAuthGrant, error)
 	CreateCode(ctx context.Context, c *model.OAuthAuthorizationCode) error
 	GetTokenState(ctx context.Context, tokenHash string) (*model.OAuthTokenState, error)
@@ -90,6 +93,9 @@ type OAuthServerConfig struct {
 	ExchangeRateBurst    int
 	ExchangeFailureLimit int
 	ExchangeFailureBurst int
+	// RegisterMaxPending caps the live never-consented dynamic clients
+	// (OAUTH_REGISTER_MAX_PENDING); 0 means the default.
+	RegisterMaxPending int
 }
 
 // OAuthError is an OAuth protocol error (RFC 6749 section 5.2 and friends).

@@ -90,6 +90,10 @@ func withRemoteMCP(secrets ...string) envOption {
 	}
 }
 
+func withRegisterMaxPending(n int) envOption {
+	return func(c *service.OAuthServerConfig) { c.RegisterMaxPending = n }
+}
+
 func withServerOff() envOption {
 	return func(c *service.OAuthServerConfig) { c.Enabled = false }
 }
