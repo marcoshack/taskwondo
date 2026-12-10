@@ -5,7 +5,9 @@ package repository_test
 // index on live grants, ON DELETE CASCADE, the parent-token join), which the
 // mock-based handler tests cannot exercise. They run only when
 // TASKWONDO_TEST_DATABASE_URL points at a PostgreSQL server the test may
-// create and drop databases on; each test gets a fresh database.
+// create and drop databases on; each test gets a fresh database. Without it
+// they skip, except in CI (CI set) or with TASKWONDO_REQUIRE_DB_TESTS=1,
+// where they fail: a CI run must not pass by silently skipping them.
 
 import (
 	"context"
@@ -37,12 +39,47 @@ const (
 	testRedirect = "http://127.0.0.1:43123/callback"
 )
 
+// dbTestsRequired reports whether a missing TASKWONDO_TEST_DATABASE_URL is a
+// failure rather than a skip: in CI (any non-empty CI other than "false" or
+// "0"), or when TASKWONDO_REQUIRE_DB_TESTS is "1" or "true".
+func dbTestsRequired(getenv func(string) string) bool {
+	switch strings.ToLower(strings.TrimSpace(getenv("TASKWONDO_REQUIRE_DB_TESTS"))) {
+	case "1", "true":
+		return true
+	}
+	ci := strings.ToLower(strings.TrimSpace(getenv("CI")))
+	return ci != "" && ci != "false" && ci != "0"
+}
+
+func TestDBTestsRequired(t *testing.T) {
+	for env, want := range map[[2]string]bool{
+		{"", ""}: false, {"", "false"}: false, {"", "0"}: false, {"0", ""}: false,
+		{"", "true"}: true, {"", "1"}: true, {"", "TRUE"}: true, {"1", ""}: true, {"true", ""}: true, {"1", "false"}: true,
+	} {
+		got := dbTestsRequired(func(k string) string {
+			switch k {
+			case "TASKWONDO_REQUIRE_DB_TESTS":
+				return env[0]
+			case "CI":
+				return env[1]
+			}
+			return ""
+		})
+		if got != want {
+			t.Errorf("REQUIRE=%q CI=%q: %v, want %v", env[0], env[1], got, want)
+		}
+	}
+}
+
 // openTestDB creates a fresh database on the server named by
 // TASKWONDO_TEST_DATABASE_URL and returns a connection to it, unmigrated.
 func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()
 	dsn := os.Getenv("TASKWONDO_TEST_DATABASE_URL")
 	if dsn == "" {
+		if dbTestsRequired(os.Getenv) {
+			t.Fatal("TASKWONDO_TEST_DATABASE_URL is not set, and DB-backed tests are required here (CI or TASKWONDO_REQUIRE_DB_TESTS=1)")
+		}
 		t.Skip("TASKWONDO_TEST_DATABASE_URL not set; skipping DB-backed test")
 	}
 	admin, err := sql.Open("postgres", dsn)
