@@ -24,6 +24,11 @@ type AuthorizeRequest struct {
 	CodeChallengeMethod string
 	Scope               string
 	Resource            string
+	// UserID is, on the decision only, the id of the user the consent page
+	// displayed. It must be the caller's: a sign-in as someone else in
+	// another tab must not turn an Allow given for one account into a grant
+	// for another.
+	UserID string
 	// Duplicated lists parameter names that appeared more than once.
 	Duplicated []string
 }
@@ -50,7 +55,26 @@ const (
 	errKeyAccountDisabled        = "oauth_account_disabled"
 	errKeyInvalidClient          = "oauth_invalid_client"
 	errKeyInvalidRedirectURI     = "oauth_invalid_redirect_uri"
+	errKeyAccountChanged         = "oauth_account_changed"
 )
+
+// checkDecisionUser makes sure the decision is for the account the consent
+// page showed.
+func checkDecisionUser(info *model.AuthInfo, shown string) error {
+	shown = strings.TrimSpace(shown)
+	if shown == "" {
+		return fmt.Errorf("user_id is required: %w", model.ErrValidation)
+	}
+	id, err := uuid.Parse(shown)
+	if err != nil {
+		return fmt.Errorf("user_id is not a valid id: %w", model.ErrValidation)
+	}
+	if id != info.UserID {
+		return model.NewKeyedError(model.ErrConflict, errKeyAccountChanged,
+			"you signed in as a different account in another tab; reload this page to continue", nil)
+	}
+	return nil
+}
 
 // checkPrincipal enforces who may consent: a web session of an active user
 // who does not have to change their password first.
@@ -235,6 +259,9 @@ func (s *OAuthServerService) AuthorizeInfo(ctx context.Context, info *model.Auth
 // browser: the client's redirect URI with a code, or with an error.
 func (s *OAuthServerService) Authorize(ctx context.Context, info *model.AuthInfo, req AuthorizeRequest, allow bool) (string, error) {
 	if err := s.checkPrincipal(ctx, info); err != nil {
+		return "", err
+	}
+	if err := checkDecisionUser(info, req.UserID); err != nil {
 		return "", err
 	}
 	check, err := s.checkAuthorize(ctx, req)

@@ -146,6 +146,7 @@ func (f *fixture) authorize(user *model.User, clientID, redirect string) (code, 
 	to, err := f.svc.Authorize(context.Background(), &model.AuthInfo{UserID: user.ID}, service.AuthorizeRequest{
 		ClientID: clientID, RedirectURI: redirect, ResponseType: "code", State: "st",
 		CodeChallenge: challenge, CodeChallengeMethod: "S256",
+		UserID: user.ID.String(),
 	}, true)
 	if err != nil {
 		f.t.Fatalf("authorize: %v", err)

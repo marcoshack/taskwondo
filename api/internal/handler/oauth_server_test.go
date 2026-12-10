@@ -71,6 +71,9 @@ type oauthEnv struct {
 
 	user *model.User
 	jwt  string
+
+	jwtUsersMu sync.Mutex
+	jwtUsers   map[string]uuid.UUID
 }
 
 type envOption func(*service.OAuthServerConfig)
@@ -137,6 +140,12 @@ func (e *oauthEnv) jwtFor(u *model.User) string {
 	if err != nil {
 		e.t.Fatalf("minting jwt: %v", err)
 	}
+	e.jwtUsersMu.Lock()
+	if e.jwtUsers == nil {
+		e.jwtUsers = map[string]uuid.UUID{}
+	}
+	e.jwtUsers[tok] = u.ID
+	e.jwtUsersMu.Unlock()
 	return tok
 }
 
@@ -287,6 +296,17 @@ func (e *oauthEnv) decide(p authzParams, decision string, opts ...reqOpt) *httpt
 		opts = []reqOpt{bearer(e.jwt)}
 	}
 	body := map[string]string{"decision": decision}
+	// Like the consent page, send the id of the user the bearer belongs to
+	// (a JWT minted by jwtFor); p may override it.
+	probe := httptest.NewRequest(http.MethodGet, "/", nil)
+	for _, o := range opts {
+		o(probe)
+	}
+	e.jwtUsersMu.Lock()
+	if id, ok := e.jwtUsers[strings.TrimPrefix(probe.Header.Get("Authorization"), "Bearer ")]; ok {
+		body["user_id"] = id.String()
+	}
+	e.jwtUsersMu.Unlock()
 	for k, v := range p {
 		body[k] = v
 	}
@@ -586,6 +606,76 @@ func TestOAuthAuthorizeDenyAndAllow(t *testing.T) {
 	// The code never reaches a log line.
 	if strings.Contains(e.logs.String(), u.Query().Get("code")) {
 		t.Fatal("authorization code logged")
+	}
+}
+
+// The decision names the user the consent page showed: missing is a 400,
+// another account (a sign-in elsewhere in another tab) is a 409 that issues
+// nothing, for Allow and for Deny.
+func TestOAuthAuthorizeDecisionBoundToShownUser(t *testing.T) {
+	e := newOAuthEnv(t)
+	_, challenge := newPKCE()
+	p := e.authzParams(model.OAuthClientMCP, testLoopback, challenge)
+	body := func(decision, userID string, omit bool) map[string]string {
+		b := map[string]string{"decision": decision}
+		for k, v := range p {
+			b[k] = v
+		}
+		if !omit {
+			b["user_id"] = userID
+		}
+		return b
+	}
+	for _, decision := range []string{"allow", "deny"} {
+		for name, b := range map[string]map[string]string{
+			"missing": body(decision, "", true), "empty": body(decision, "", false), "not an id": body(decision, "ada", false),
+		} {
+			w := e.postJSON("/api/v1/oauth/authorize", b, bearer(e.jwt))
+			if w.Code != 400 || decodeMap(t, w)["error"].(map[string]any)["code"] != CodeValidationError || !strings.Contains(w.Body.String(), "user_id") {
+				t.Fatalf("%s %s user_id: %d %s", decision, name, w.Code, w.Body.String())
+			}
+		}
+		other := e.addUser(decision + "-other@example.com")
+		w := e.postJSON("/api/v1/oauth/authorize", body(decision, other.ID.String(), false), bearer(e.jwt))
+		if w.Code != 409 || errorKey(t, w) != "oauth_account_changed" || decodeMap(t, w)["error"].(map[string]any)["code"] != CodeConflict {
+			t.Fatalf("%s for another user: %d %s", decision, w.Code, w.Body.String())
+		}
+		// The page showed Ada, but the browser now holds the other
+		// account's session: still refused.
+		w = e.postJSON("/api/v1/oauth/authorize", body(decision, e.user.ID.String(), false), bearer(e.jwtFor(other)))
+		if w.Code != 409 || errorKey(t, w) != "oauth_account_changed" {
+			t.Fatalf("%s with a switched session: %d %s", decision, w.Code, w.Body.String())
+		}
+	}
+	if len(e.repo.grants) != 0 || len(e.repo.codes) != 0 {
+		t.Fatal("a mismatched decision issued something")
+	}
+	// The matching id goes through.
+	u := redirectTo(t, e.postJSON("/api/v1/oauth/authorize", body("allow", e.user.ID.String(), false), bearer(e.jwt)))
+	if u.Query().Get("code") == "" {
+		t.Fatalf("matching user_id: %s", u)
+	}
+}
+
+// A step-2 error tells the page whether it may follow redirect_to by itself:
+// first-party and loopback clients yes, a connector's off-site URI no.
+func TestOAuthAuthorizeStep2ErrorDescribesTheRedirect(t *testing.T) {
+	e := newOAuthEnv(t, withRemoteMCP())
+	_, challenge := newPKCE()
+	p := e.authzParams(model.OAuthClientMCP, testLoopback, challenge)
+	p["response_type"] = "token"
+	data := decodeMap(t, e.consentInfo(p))["data"].(map[string]any)
+	if data["redirect_error"] != "unsupported_response_type" || data["first_party"] != true || data["loopback"] != true ||
+		data["redirect_host"] != "127.0.0.1:51234" {
+		t.Fatalf("first-party step-2 error: %v", data)
+	}
+	id := e.registerConnector("Conn")
+	p = e.authzParams(id, testConnectorCB, challenge)
+	p["response_type"] = "token"
+	data = decodeMap(t, e.consentInfo(p))["data"].(map[string]any)
+	if data["redirect_error"] != "unsupported_response_type" || data["first_party"] != false || data["loopback"] != false ||
+		data["redirect_host"] != "connector.example.com" || !strings.HasPrefix(data["redirect_to"].(string), testConnectorCB+"?") {
+		t.Fatalf("connector step-2 error: %v", data)
 	}
 }
 

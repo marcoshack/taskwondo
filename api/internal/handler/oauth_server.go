@@ -151,6 +151,8 @@ func writeConsentError(w http.ResponseWriter, r *http.Request, err error) {
 		writeErrorFromService(w, http.StatusForbidden, CodeForbidden, err)
 	case errors.Is(err, model.ErrValidation):
 		writeErrorFromService(w, http.StatusBadRequest, CodeValidationError, err)
+	case errors.Is(err, model.ErrConflict):
+		writeErrorFromService(w, http.StatusConflict, CodeConflict, err)
 	default:
 		log.Ctx(r.Context()).Error().Err(err).Msg("oauth consent request failed")
 		writeError(w, http.StatusInternalServerError, CodeInternalError, "internal server error")
@@ -168,9 +170,16 @@ func (h *OAuthServerHandler) AuthorizeClient(w http.ResponseWriter, r *http.Requ
 	}
 	noStore(w)
 	if check.RedirectError != "" {
+		// first_party, loopback and redirect_host let the page decide
+		// whether to follow redirect_to by itself (first-party and loopback
+		// clients) or to show the error and let the user choose to return
+		// to a connector's host (RFC 9700 section 4.11.2).
 		writeData(w, http.StatusOK, map[string]any{
 			"redirect_error": check.RedirectError,
 			"redirect_to":    check.RedirectTo,
+			"first_party":    check.Client.FirstParty,
+			"loopback":       check.Loopback,
+			"redirect_host":  check.RedirectHost,
 		})
 		return
 	}
@@ -194,6 +203,7 @@ type authorizeDecisionRequest struct {
 	CodeChallengeMethod string `json:"code_challenge_method"`
 	Scope               string `json:"scope"`
 	Resource            string `json:"resource"`
+	UserID              string `json:"user_id"`
 	Decision            string `json:"decision"`
 }
 
@@ -220,6 +230,7 @@ func (h *OAuthServerHandler) Authorize(w http.ResponseWriter, r *http.Request) {
 		CodeChallengeMethod: req.CodeChallengeMethod,
 		Scope:               req.Scope,
 		Resource:            req.Resource,
+		UserID:              req.UserID,
 	}, req.Decision == "allow")
 	if err != nil {
 		writeConsentError(w, r, err)
