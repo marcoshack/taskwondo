@@ -4,7 +4,9 @@ import type { CatalogNamespace, NavigationCatalogInput, NavigationEntry } from '
 import { matchNavigationItems } from './navigationSearch'
 import * as sidebarNav from './sidebarNav'
 import {
+  authenticationTabPath,
   preferencesNavItems,
+  preferencesTabNavItems,
   projectNavItems,
   systemSettingsNavItems,
   userNavItems,
@@ -81,7 +83,7 @@ describe('buildNavigationCatalog — active project', () => {
     const entries = build()
     expect(inGroup(entries, 'project')).toEqual([])
     // The rest of the catalog is unaffected.
-    expect(inGroup(entries, 'preferences')).toHaveLength(5)
+    expect(inGroup(entries, 'preferences')).toHaveLength(6)
   })
 
   it('gives a customer in that project Support and nothing else', () => {
@@ -169,14 +171,27 @@ describe('buildNavigationCatalog — the project list', () => {
 })
 
 describe('buildNavigationCatalog — preferences', () => {
-  it('lists the five preferences pages for every user', () => {
+  it('lists the five preferences pages, then the Connected apps tab, for every user', () => {
     expect(labels(inGroup(build(), 'preferences'))).toEqual([
       'preferences.sidebar.profile',
       'preferences.sidebar.general',
       'preferences.sidebar.appearance',
       'preferences.sidebar.notifications',
       'preferences.sidebar.authentication',
+      'preferences.authentication.tabs.connectedApps',
     ])
+  })
+
+  it('deep-links the Connected apps tab', () => {
+    const entry = inGroup(build({ user: null }), 'preferences').find(
+      (e) => e.label === 'preferences.authentication.tabs.connectedApps',
+    )
+    expect(entry?.target).toEqual({ kind: 'route', to: '/preferences/authentication?tab=connected-apps' })
+  })
+
+  it('links the default tab without a query', () => {
+    expect(authenticationTabPath('password')).toBe('/preferences/authentication')
+    expect(authenticationTabPath('api-keys')).toBe('/preferences/authentication?tab=api-keys')
   })
 })
 
@@ -279,6 +294,7 @@ describe('every shared sidebar builder is wired into the catalog', () => {
     projectNavItems: () => projectNavItems(keyEcho, '/d/projects/TF', false),
     userNavItems: () => userNavItems(keyEcho),
     preferencesNavItems: () => preferencesNavItems(keyEcho),
+    preferencesTabNavItems: () => preferencesTabNavItems(keyEcho),
     systemSettingsNavItems: () => systemSettingsNavItems(keyEcho),
   }
 
