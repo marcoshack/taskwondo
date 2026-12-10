@@ -907,6 +907,53 @@ func TestRetryRefusedAgainIs503(t *testing.T) {
 	}
 }
 
+// A tool error never names the API as the container reaches it.
+func TestToolErrorsHideTheInternalAPIURL(t *testing.T) {
+	h := newRemoteHarness(t, nil)
+	dropConnection := func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}
+	truncatedBody := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"data":`)
+		w.(http.Flusher).Flush()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}
+	apiHost := strings.TrimPrefix(h.api.URL, "http://")
+	for name, handler := range map[string]http.HandlerFunc{"dropped connection": dropConnection, "truncated body": truncatedBody} {
+		t.Run(name, func(t *testing.T) {
+			h.api.handle("/api/v1/acme/projects", handler)
+			result := h.callTool(t, subjectToken("alice"), "list_projects", map[string]any{"namespace": "acme"})
+			text := allText(result)
+			if !result.IsError || !strings.Contains(text, "Taskwondo is not reachable right now; try again") {
+				t.Fatalf("result = %q", text)
+			}
+			if strings.Contains(text, apiHost) || strings.Contains(text, "127.0.0.1") || strings.Contains(text, "http://") {
+				t.Fatalf("tool error reveals the internal API: %q", text)
+			}
+		})
+	}
+	if !strings.Contains(h.logs.String(), apiHost) {
+		t.Fatalf("the operator log lacks the detail: %s", h.logs.String())
+	}
+}
+
+// In stdio mode the URL is the user's own, and the detail is kept.
+func TestStdioTransportErrorsKeepTheDetail(t *testing.T) {
+	c := newClientWithSource(context.Background(), "http://127.0.0.1:1", staticToken{value: "twk_x"}, "")
+	_, err := c.GetMe()
+	if err == nil || !strings.Contains(err.Error(), "request failed") || !strings.Contains(err.Error(), "127.0.0.1:1") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestToolMiddlewareRefusesCallsWithoutCredential(t *testing.T) {
 	api := newFakeAPI(t)
 	t.Setenv("TASKWONDO_URL", api.URL)

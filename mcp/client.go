@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/rs/zerolog"
 )
 
 // Client is an HTTP client for the Taskwondo REST API, bound to one tool call.
@@ -197,12 +199,28 @@ func (c *Client) doRequest(method, path string, body interface{}) ([]byte, error
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, c.transportError("read response", err)
 	}
 	if resp.StatusCode >= 400 {
 		return nil, apiErrorFromBody(resp.StatusCode, respBody)
 	}
 	return respBody, nil
+}
+
+// errAPIUnreachable is serve mode's tool error for a failed API request.
+var errAPIUnreachable = errors.New("Taskwondo is not reachable right now; try again")
+
+// transportError describes a request that failed below HTTP. In serve mode
+// the API URL is the deployment's internal one (http://api:8080) and a
+// transport error names it, and the addresses behind it, so the user gets a
+// generic message and the detail goes to the server log. In stdio mode the
+// URL is the user's own and the detail helps them.
+func (c *Client) transportError(op string, err error) error {
+	if _, internal := c.tokens.(*exchangedTokenSource); internal {
+		zerolog.Ctx(c.ctx).Error().Err(err).Msg("API " + op + " failed")
+		return errAPIUnreachable
+	}
+	return fmt.Errorf("%s: %w", op, err)
 }
 
 // send performs one API request with the current bearer. When the API answers
@@ -233,7 +251,7 @@ func (c *Client) send(httpClient *http.Client, method, path string, payload []by
 		}
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("request failed: %w", err)
+			return nil, c.transportError("request failed", err)
 		}
 		if resp.StatusCode != http.StatusUnauthorized {
 			return resp, nil
@@ -583,7 +601,7 @@ func (c *Client) UploadAttachment(projectKey string, itemNumber int, filename st
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, c.transportError("read response", err)
 	}
 	if resp.StatusCode >= 400 {
 		return nil, apiErrorFromBody(resp.StatusCode, respBody)
@@ -1005,7 +1023,7 @@ func (c *Client) DownloadAttachmentTo(projectKey string, itemNumber int, attachm
 	}
 	n, err := io.Copy(w, src)
 	if err != nil {
-		return n, "", fmt.Errorf("write file: %w", err)
+		return n, "", c.transportError("download", err)
 	}
 	if limit > 0 && n > limit {
 		return n, "", errAttachmentTooLarge

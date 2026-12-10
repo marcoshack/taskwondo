@@ -300,6 +300,7 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 	outcome := &requestOutcome{}
 	source := &exchangedTokenSource{ex: s.exchanger, subject: secret(bearer), outcome: outcome}
 	ctx := withCredentials(r.Context(), exchangedCredentials{apiURL: s.cfg.apiURL, source: source})
+	ctx = s.log.WithContext(ctx)
 	ctx = withServeInfo(ctx, &serveInfo{maxAttachmentBytes: s.cfg.maxAttachmentBytes, webBaseURL: s.cfg.issuer})
 	inner := r.WithContext(ctx)
 	inner.Body = io.NopCloser(bytes.NewReader(body))
