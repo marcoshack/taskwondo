@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [api, web, worker]
+        package: [api, web, worker, mcp]
     steps:
       - uses: dataaxiom/ghcr-cleanup-action@v1
         with:
