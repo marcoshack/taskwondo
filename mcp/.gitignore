@@ -1,0 +1,3 @@
+# Output of a bare `go build` in this directory
+/mcp
+/mcp.exe

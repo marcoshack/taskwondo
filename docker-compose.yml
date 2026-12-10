@@ -65,7 +65,7 @@ services:
       - TASKWONDO_MCP_MAX_CONCURRENT_ATTACHMENTS=${TASKWONDO_MCP_MAX_CONCURRENT_ATTACHMENTS:-2}
       # A soft heap target under the 256M limit below, so the Go runtime
       # collects harder before the kernel would kill the container.
-      - GOMEMLIMIT=200MiB
+      - GOMEMLIMIT=192MiB
     depends_on:
       api:
         condition: service_healthy
