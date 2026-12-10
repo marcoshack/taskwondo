@@ -99,6 +99,7 @@ const (
 	ctxKeyNamespaceArg
 	ctxKeyServeInfo
 	ctxKeyBrowser
+	ctxKeyLargeSlot
 )
 
 func withMode(ctx context.Context, m toolMode) context.Context {
@@ -256,6 +257,12 @@ func toolContextMiddleware(mode toolMode, session *toolSession, local credential
 			if mode == modeServe {
 				if credentialsFrom(ctx) == nil {
 					return mcp.NewToolResultError("Not authenticated."), nil
+				}
+				// A tool that holds a file in memory waits for a large slot.
+				if slot := largeSlotFrom(ctx); slot != nil && largeTools[request.Params.Name] {
+					if err := slot.acquire(ctx); err != nil {
+						return mcp.NewToolResultError(serverBusyMessage), nil
+					}
 				}
 			} else if local != nil {
 				ctx = withCredentials(ctx, local)

@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-// ipRateLimiter is a token bucket per client IP: perMinute tokens a minute,
-// holding at most burst.
-type ipRateLimiter struct {
+// rateLimiter is a token bucket per key (a client IP, or a subject hash):
+// perMinute tokens a minute, holding at most burst.
+type rateLimiter struct {
 	mu        sync.Mutex
 	perSecond float64
 	burst     float64
@@ -31,8 +31,8 @@ type rateBucket struct {
 // on every call.
 const maxRateBuckets = 100_000
 
-func newIPRateLimiter(perMinute, burst int) *ipRateLimiter {
-	return &ipRateLimiter{
+func newRateLimiter(perMinute, burst int) *rateLimiter {
+	return &rateLimiter{
 		perSecond: float64(perMinute) / 60,
 		burst:     float64(burst),
 		buckets:   map[string]*rateBucket{},
@@ -42,9 +42,42 @@ func newIPRateLimiter(perMinute, burst int) *ipRateLimiter {
 
 // allow takes one token from key's bucket. When the bucket is empty it says
 // how long until the next token.
-func (l *ipRateLimiter) allow(key string) (bool, time.Duration) {
+func (l *rateLimiter) allow(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	b := l.bucketLocked(key)
+	if b.tokens >= 1 {
+		b.tokens--
+		return true, 0
+	}
+	return false, l.waitLocked(b)
+}
+
+// check says whether key's bucket holds a token, without taking it.
+func (l *rateLimiter) check(key string) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := l.bucketLocked(key)
+	if b.tokens >= 1 {
+		return true, 0
+	}
+	return false, l.waitLocked(b)
+}
+
+// charge takes one token from key's bucket if it has one. It is for a request
+// that check let through and that turned out to be one the bucket pays for.
+func (l *rateLimiter) charge(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b := l.bucketLocked(key); b.tokens >= 1 {
+		b.tokens--
+	} else {
+		b.tokens = 0
+	}
+}
+
+// bucketLocked returns key's bucket refilled to now, creating a full one.
+func (l *rateLimiter) bucketLocked(key string) *rateBucket {
 	now := l.now()
 	if now.Sub(l.lastSweep) > time.Minute || len(l.buckets) >= maxRateBuckets {
 		l.sweep(now)
@@ -58,16 +91,15 @@ func (l *ipRateLimiter) allow(key string) (bool, time.Duration) {
 		b.tokens = math.Min(l.burst, b.tokens+elapsed*l.perSecond)
 	}
 	b.last = now
-	if b.tokens >= 1 {
-		b.tokens--
-		return true, 0
-	}
-	wait := time.Duration((1 - b.tokens) / l.perSecond * float64(time.Second))
-	return false, wait
+	return b
+}
+
+func (l *rateLimiter) waitLocked(b *rateBucket) time.Duration {
+	return time.Duration((1 - b.tokens) / l.perSecond * float64(time.Second))
 }
 
 // sweep drops the buckets that have refilled completely; they hold no state.
-func (l *ipRateLimiter) sweep(now time.Time) {
+func (l *rateLimiter) sweep(now time.Time) {
 	l.lastSweep = now
 	for k, b := range l.buckets {
 		if b.tokens+now.Sub(b.last).Seconds()*l.perSecond >= l.burst {
@@ -130,12 +162,19 @@ func parseForwardedAddr(s string) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// clientIP is the address the request came from. The peer is the client
-// unless it is a trusted proxy; then X-Forwarded-For is walked right to left to
-// the first entry that is not a trusted proxy. When every entry is trusted the
-// leftmost is used; an unparseable entry stops the walk at the last good one.
-// X-Real-IP counts only from a trusted peer that sent no X-Forwarded-For.
-func clientIP(r *http.Request, trusted []netip.Prefix) netip.Addr {
+// clientIP is the address the request came from, counting proxies by hops
+// rather than by address: a client on a private network is itself in a
+// trusted range, so "skip every trusted entry" would let it name any address
+// in X-Forwarded-For.
+//
+//   - A peer outside the trusted ranges is the client; headers are ignored.
+//   - From a trusted peer, X-Forwarded-For is split on commas and the entry
+//     hops positions from the right is the client (hops=1: the rightmost, the
+//     address the nearest proxy saw). With fewer entries the leftmost is
+//     used; an unparseable chosen entry falls back to the peer.
+//   - From a trusted peer without X-Forwarded-For, X-Real-IP if it parses,
+//     else the peer.
+func clientIP(r *http.Request, trusted []netip.Prefix, hops int) netip.Addr {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -144,13 +183,14 @@ func clientIP(r *http.Request, trusted []netip.Prefix) netip.Addr {
 	if !ok || !isTrusted(peer, trusted) {
 		return peer
 	}
+	if hops < 1 {
+		hops = 1
+	}
 
 	var entries []string
 	for _, v := range r.Header.Values("X-Forwarded-For") {
 		for _, e := range strings.Split(v, ",") {
-			if e = strings.TrimSpace(e); e != "" {
-				entries = append(entries, e)
-			}
+			entries = append(entries, strings.TrimSpace(e))
 		}
 	}
 	if len(entries) == 0 {
@@ -159,18 +199,14 @@ func clientIP(r *http.Request, trusted []netip.Prefix) netip.Addr {
 		}
 		return peer
 	}
-	last := peer
-	for i := len(entries) - 1; i >= 0; i-- {
-		a, ok := parseForwardedAddr(entries[i])
-		if !ok {
-			return last
-		}
-		if !isTrusted(a, trusted) {
-			return a
-		}
-		last = a
+	i := len(entries) - hops
+	if i < 0 {
+		i = 0
 	}
-	return last
+	if a, ok := parseForwardedAddr(entries[i]); ok {
+		return a
+	}
+	return peer
 }
 
 // rateLimitKey groups an IPv6 client by its /64, which one subscriber

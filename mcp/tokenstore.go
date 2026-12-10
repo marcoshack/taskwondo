@@ -231,13 +231,20 @@ func credentialsPath(configDir string) string {
 }
 
 // loadCredentialsRaw reads credentials.json as raw values so keys this build
-// does not own survive a rewrite. A missing file is (nil, nil).
+// does not own survive a rewrite. A missing file is (nil, nil). Like the token
+// file, it is opened without following a symlink (or, on Windows, a reparse
+// point): it can hold an API key and decides which server tokens go to.
 func loadCredentialsRaw(configDir string) (map[string]json.RawMessage, error) {
-	data, err := os.ReadFile(credentialsPath(configDir))
+	f, err := openNoFollow(credentialsPath(configDir))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
+		return nil, fmt.Errorf("read credentials: %w", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileBytes))
+	if err != nil {
 		return nil, fmt.Errorf("read credentials: %w", err)
 	}
 	raw := map[string]json.RawMessage{}

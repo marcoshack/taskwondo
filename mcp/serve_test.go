@@ -183,7 +183,9 @@ func testServeConfig(apiURL string) *serveConfig {
 		rateLimit:          100000,
 		rateBurst:          100000,
 		trustedProxies:     nil,
+		trustedProxyHops:   1,
 		maxAttachmentBytes: defaultMaxAttachmentBytes,
+		maxConcurrentLarge: defaultMaxLarge,
 	}
 }
 
@@ -374,11 +376,13 @@ func TestServeConfigDefaults(t *testing.T) {
 	if cfg.issuer != "https://taskwondo.example.com" {
 		t.Errorf("issuer = %q", cfg.issuer)
 	}
-	if cfg.addr != ":8090" || cfg.rateLimit != 300 || cfg.rateBurst != 60 || cfg.maxAttachmentBytes != 10485760 {
+	if cfg.addr != ":8090" || cfg.rateLimit != 300 || cfg.rateBurst != 60 || cfg.maxAttachmentBytes != 10485760 ||
+		cfg.maxConcurrentLarge != 2 {
 		t.Errorf("defaults = %+v", cfg)
 	}
-	if len(cfg.trustedProxies) != 1 || cfg.trustedProxies[0] != netip.MustParsePrefix("172.16.0.0/12") {
-		t.Errorf("trusted proxies = %v", cfg.trustedProxies)
+	wantProxies := []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128"), netip.MustParsePrefix("172.16.0.0/12")}
+	if fmt.Sprint(cfg.trustedProxies) != fmt.Sprint(wantProxies) || cfg.trustedProxyHops != 1 {
+		t.Errorf("trusted proxies = %v, hops = %d", cfg.trustedProxies, cfg.trustedProxyHops)
 	}
 	if cfg.metadataURL() != "https://taskwondo.example.com/.well-known/oauth-protected-resource/mcp" {
 		t.Errorf("metadata URL = %q", cfg.metadataURL())
@@ -404,7 +408,10 @@ func TestServeConfigRefusesStartup(t *testing.T) {
 		"bad rate limit":        {"TASKWONDO_MCP_RATE_LIMIT": "fast"},
 		"zero burst":            {"TASKWONDO_MCP_RATE_BURST": "0"},
 		"bad proxies":           {"TASKWONDO_MCP_TRUSTED_PROXIES": "10.0.0.0/8,nonsense"},
+		"zero proxy hops":       {"TASKWONDO_MCP_TRUSTED_PROXY_HOPS": "0"},
+		"bad proxy hops":        {"TASKWONDO_MCP_TRUSTED_PROXY_HOPS": "two"},
 		"negative attachment":   {"TASKWONDO_MCP_MAX_ATTACHMENT_BYTES": "-1"},
+		"zero concurrent large": {"TASKWONDO_MCP_MAX_CONCURRENT_ATTACHMENTS": "0"},
 		"bad listen address":    {"TASKWONDO_MCP_ADDR": "8090"},
 	}
 	for name, override := range cases {
@@ -903,6 +910,53 @@ func TestRetryRefusedAgainIs503(t *testing.T) {
 	}
 }
 
+// A tool error never names the API as the container reaches it.
+func TestToolErrorsHideTheInternalAPIURL(t *testing.T) {
+	h := newRemoteHarness(t, nil)
+	dropConnection := func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}
+	truncatedBody := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"data":`)
+		w.(http.Flusher).Flush()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}
+	apiHost := strings.TrimPrefix(h.api.URL, "http://")
+	for name, handler := range map[string]http.HandlerFunc{"dropped connection": dropConnection, "truncated body": truncatedBody} {
+		t.Run(name, func(t *testing.T) {
+			h.api.handle("/api/v1/acme/projects", handler)
+			result := h.callTool(t, subjectToken("alice"), "list_projects", map[string]any{"namespace": "acme"})
+			text := allText(result)
+			if !result.IsError || !strings.Contains(text, "Taskwondo is not reachable right now; try again") {
+				t.Fatalf("result = %q", text)
+			}
+			if strings.Contains(text, apiHost) || strings.Contains(text, "127.0.0.1") || strings.Contains(text, "http://") {
+				t.Fatalf("tool error reveals the internal API: %q", text)
+			}
+		})
+	}
+	if !strings.Contains(h.logs.String(), apiHost) {
+		t.Fatalf("the operator log lacks the detail: %s", h.logs.String())
+	}
+}
+
+// In stdio mode the URL is the user's own, and the detail is kept.
+func TestStdioTransportErrorsKeepTheDetail(t *testing.T) {
+	c := newClientWithSource(context.Background(), "http://127.0.0.1:1", staticToken{value: "twk_x"}, "")
+	_, err := c.GetMe()
+	if err == nil || !strings.Contains(err.Error(), "request failed") || !strings.Contains(err.Error(), "127.0.0.1:1") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestToolMiddlewareRefusesCallsWithoutCredential(t *testing.T) {
 	api := newFakeAPI(t)
 	t.Setenv("TASKWONDO_URL", api.URL)
@@ -1178,6 +1232,75 @@ func TestPerIPRateLimit(t *testing.T) {
 	}
 }
 
+// Many users behind one address are each charged to their own bucket, so a
+// well-behaved mix is never throttled by the per-IP limit.
+func TestOneIPManyUsersIsNotThrottled(t *testing.T) {
+	h := newRemoteHarness(t, func(c *serveConfig) { c.rateLimit = 60; c.rateBurst = 2 })
+	for round := 0; round < 2; round++ {
+		for i := 0; i < 10; i++ {
+			resp, body := h.post(t, "Bearer "+subjectToken(fmt.Sprintf("user-%d", i)), initializeBody())
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("round %d user %d = %d %s", round, i, resp.StatusCode, body)
+			}
+		}
+	}
+	// One user over its own budget is limited, without touching the others.
+	resp, body := h.post(t, "Bearer "+subjectToken("user-0"), initializeBody())
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" ||
+		!strings.Contains(string(body), "RATE_LIMIT_EXCEEDED") {
+		t.Fatalf("user over its budget = %d %s", resp.StatusCode, body)
+	}
+	assertCORS(t, resp)
+	if resp, _ := h.post(t, "Bearer "+subjectToken("user-new"), initializeBody()); resp.StatusCode != http.StatusOK {
+		t.Fatalf("another user after one ran dry = %d", resp.StatusCode)
+	}
+}
+
+// Requests that fail authentication are charged to the IP; once it is dry,
+// even a valid bearer from it is refused before any exchange.
+func TestBadBearerFloodSpendsTheIPBucket(t *testing.T) {
+	h := newRemoteHarness(t, func(c *serveConfig) { c.rateLimit = 60; c.rateBurst = 3 })
+	dead := subjectToken("dead")
+	h.api.mu.Lock()
+	h.api.refuse[dead] = true
+	h.api.mu.Unlock()
+
+	if resp, _ := h.post(t, "", initializeBody()); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no header = %d", resp.StatusCode)
+	}
+	if resp, _ := h.post(t, "Bearer twk_malformed", initializeBody()); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("malformed = %d", resp.StatusCode)
+	}
+	if resp, _ := h.post(t, "Bearer "+dead, initializeBody()); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("refused subject = %d", resp.StatusCode)
+	}
+	before := h.api.exchangeCount()
+	for _, auth := range []string{"Bearer twk_malformed", "Bearer " + subjectToken("fresh-random"), "Bearer " + subjectToken("good")} {
+		resp, _ := h.post(t, auth, initializeBody())
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("%s after the flood = %d, want 429", auth, resp.StatusCode)
+		}
+	}
+	if got := h.api.exchangeCount(); got != before {
+		t.Fatalf("a dry IP still cost %d exchanges", got-before)
+	}
+}
+
+// Authenticated requests do not spend the IP bucket.
+func TestAuthenticatedRequestsDoNotSpendTheIPBucket(t *testing.T) {
+	h := newRemoteHarness(t, func(c *serveConfig) { c.rateLimit = 60; c.rateBurst = 2 })
+	for i := 0; i < 6; i++ {
+		if resp, _ := h.post(t, "Bearer "+subjectToken(fmt.Sprintf("u%d", i)), initializeBody()); resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d = %d", i, resp.StatusCode)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if resp, _ := h.post(t, "Bearer twk_malformed", initializeBody()); resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("bad bearer %d = %d, want the IP bucket still full", i, resp.StatusCode)
+		}
+	}
+}
+
 func TestPerIPRateLimitBehindTrustedProxy(t *testing.T) {
 	h := newRemoteHarness(t, func(c *serveConfig) {
 		c.rateLimit = 60
@@ -1197,22 +1320,35 @@ func TestPerIPRateLimitBehindTrustedProxy(t *testing.T) {
 }
 
 func TestClientIP(t *testing.T) {
-	trusted, _ := parseTrustedProxies("10.0.0.0/8, 172.16.0.0/12")
+	trusted, _ := parseTrustedProxies(defaultTrustedProxies + ",10.0.0.0/8,192.168.0.0/16,fc00::/7")
 	cases := []struct {
-		name, peer, xff, xri, want string
+		name, peer, xff, xri string
+		hops                 int
+		want                 string
 	}{
-		{"untrusted peer ignores headers", "203.0.113.5:1234", "1.1.1.1", "2.2.2.2", "203.0.113.5"},
-		{"trusted peer, one hop", "172.18.0.3:5555", "198.51.100.1", "", "198.51.100.1"},
-		{"client-forged leftmost entry", "172.18.0.3:5555", "6.6.6.6, 198.51.100.1", "", "198.51.100.1"},
-		{"chain of trusted proxies", "172.18.0.3:5555", "198.51.100.1, 10.0.0.2", "", "198.51.100.1"},
-		{"all trusted takes leftmost", "172.18.0.3:5555", "10.0.0.9, 10.0.0.2", "", "10.0.0.9"},
-		{"unparseable stops the walk", "172.18.0.3:5555", "198.51.100.1, garbage, 10.0.0.2", "", "10.0.0.2"},
-		{"unparseable last entry", "172.18.0.3:5555", "198.51.100.1, garbage", "", "172.18.0.3"},
-		{"entry with port", "172.18.0.3:5555", "198.51.100.1:443", "", "198.51.100.1"},
-		{"ipv6 entry", "172.18.0.3:5555", "[2001:db8::1]:443", "", "2001:db8::1"},
-		{"x-real-ip without xff", "172.18.0.3:5555", "", "198.51.100.4", "198.51.100.4"},
-		{"x-real-ip ignored with xff", "172.18.0.3:5555", "198.51.100.1", "198.51.100.4", "198.51.100.1"},
-		{"trusted peer without headers", "172.18.0.3:5555", "", "", "172.18.0.3"},
+		{"untrusted peer ignores headers", "203.0.113.5:1234", "1.1.1.1", "2.2.2.2", 1, "203.0.113.5"},
+		{"trusted peer, one hop", "172.18.0.3:5555", "198.51.100.1", "", 1, "198.51.100.1"},
+		{"client-forged leftmost entry", "172.18.0.3:5555", "6.6.6.6, 198.51.100.1", "", 1, "198.51.100.1"},
+		// A LAN client's own address is private, so it is "trusted" by range;
+		// the hop count still takes what nginx saw, not what the client wrote.
+		{"private client spoofing through nginx", "172.18.0.3:5555", "203.0.113.77, 192.168.1.50", "", 1, "192.168.1.50"},
+		{"private client spoofing a private entry", "172.18.0.3:5555", "10.9.9.9, 192.168.1.50", "", 1, "192.168.1.50"},
+		{"cdn in front of nginx", "172.18.0.3:5555", "6.6.6.6, 198.51.100.1, 104.16.0.9", "", 2, "198.51.100.1"},
+		{"cdn, client sent nothing", "172.18.0.3:5555", "198.51.100.1, 104.16.0.9", "", 2, "198.51.100.1"},
+		{"fewer entries than hops takes leftmost", "172.18.0.3:5555", "198.51.100.1", "", 3, "198.51.100.1"},
+		{"garbage chosen entry falls back to peer", "172.18.0.3:5555", "198.51.100.1, garbage", "", 1, "172.18.0.3"},
+		{"garbage elsewhere is ignored", "172.18.0.3:5555", "garbage, 198.51.100.1", "", 1, "198.51.100.1"},
+		{"empty chosen entry falls back to peer", "172.18.0.3:5555", "198.51.100.1, ", "", 1, "172.18.0.3"},
+		{"entry with port", "172.18.0.3:5555", "198.51.100.1:443", "", 1, "198.51.100.1"},
+		{"ipv6 entry with port", "172.18.0.3:5555", "[2001:db8::1]:443", "", 1, "2001:db8::1"},
+		{"ipv6 entry bare", "172.18.0.3:5555", "6.6.6.6, 2001:db8::7", "", 1, "2001:db8::7"},
+		{"ipv6 trusted peer", "[::1]:5555", "2001:db8::9", "", 1, "2001:db8::9"},
+		{"ipv6 untrusted peer", "[2001:db8::5]:5555", "198.51.100.1", "", 1, "2001:db8::5"},
+		{"ipv4-mapped entry", "172.18.0.3:5555", "::ffff:198.51.100.3", "", 1, "198.51.100.3"},
+		{"x-real-ip without xff", "172.18.0.3:5555", "", "198.51.100.4", 1, "198.51.100.4"},
+		{"garbage x-real-ip", "172.18.0.3:5555", "", "nope", 1, "172.18.0.3"},
+		{"x-real-ip ignored with xff", "172.18.0.3:5555", "198.51.100.1", "198.51.100.4", 1, "198.51.100.1"},
+		{"trusted peer without headers", "172.18.0.3:5555", "", "", 1, "172.18.0.3"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1224,10 +1360,40 @@ func TestClientIP(t *testing.T) {
 			if tc.xri != "" {
 				r.Header.Set("X-Real-IP", tc.xri)
 			}
-			if got := clientIP(r, trusted).String(); got != tc.want {
+			if got := clientIP(r, trusted, tc.hops).String(); got != tc.want {
 				t.Fatalf("clientIP = %s, want %s", got, tc.want)
 			}
 		})
+	}
+	t.Run("several header lines are one list", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		r.RemoteAddr = "172.18.0.3:5555"
+		r.Header.Add("X-Forwarded-For", "6.6.6.6")
+		r.Header.Add("X-Forwarded-For", "198.51.100.1")
+		if got := clientIP(r, trusted, 1).String(); got != "198.51.100.1" {
+			t.Fatalf("clientIP = %s", got)
+		}
+	})
+}
+
+// A client on the LAN, whose own address is in a trusted range, cannot buy a
+// fresh bucket per request by writing X-Forwarded-For through nginx.
+func TestPrivateClientCannotSpoofThroughOneHop(t *testing.T) {
+	h := newRemoteHarness(t, func(c *serveConfig) {
+		c.rateLimit = 60
+		c.rateBurst = 1
+		c.trustedProxies, _ = parseTrustedProxies(defaultTrustedProxies + ",192.168.0.0/16")
+	})
+	// nginx appends the address it saw (192.168.1.50) to whatever the client sent.
+	for i, forged := range []string{"203.0.113.1", "203.0.113.2"} {
+		resp, _ := h.post(t, "Bearer twk_x", initializeBody(), "X-Forwarded-For", forged+", 192.168.1.50")
+		want := http.StatusUnauthorized
+		if i > 0 {
+			want = http.StatusTooManyRequests
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("request %d = %d, want %d", i, resp.StatusCode, want)
+		}
 	}
 }
 
@@ -1244,7 +1410,7 @@ func TestRateLimitKeyGroupsIPv6By64(t *testing.T) {
 }
 
 func TestRateLimiterRefillsAndSweeps(t *testing.T) {
-	l := newIPRateLimiter(60, 1)
+	l := newRateLimiter(60, 1)
 	now := time.Unix(0, 0)
 	l.now = func() time.Time { return now }
 	if ok, _ := l.allow("a"); !ok {
@@ -1260,6 +1426,20 @@ func TestRateLimiterRefillsAndSweeps(t *testing.T) {
 	}
 	if _, exists := l.buckets["a"]; exists {
 		t.Fatal("idle bucket not swept")
+	}
+
+	// check never takes a token; charge does, and never below zero.
+	c := newRateLimiter(60, 1)
+	c.now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		if ok, _ := c.check("k"); !ok {
+			t.Fatal("check spent a token")
+		}
+	}
+	c.charge("k")
+	c.charge("k")
+	if ok, wait := c.check("k"); ok || retryAfterSeconds(wait) != "1" {
+		t.Fatalf("after charge: %v %v", ok, wait)
 	}
 }
 

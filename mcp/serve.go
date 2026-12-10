@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,11 +33,17 @@ type serveConfig struct {
 	rateLimit          int
 	rateBurst          int
 	trustedProxies     []netip.Prefix
+	trustedProxyHops   int
 	maxAttachmentBytes int64
+	maxConcurrentLarge int
 }
 
 // stdioOnlyVariables configure the local server and are ignored in serve mode.
 var stdioOnlyVariables = []string{"TASKWONDO_URL", "TASKWONDO_API_KEY", "TASKWONDO_NAMESPACE", "TASKWONDO_CONFIG_DIR"}
+
+// defaultTrustedProxies is loopback plus Docker's private range, where the
+// bundled nginx is.
+const defaultTrustedProxies = "127.0.0.0/8,::1/128,172.16.0.0/12"
 
 var clientSecretShape = regexp.MustCompile(`^[A-Za-z0-9_-]{32,}$`)
 
@@ -105,10 +112,13 @@ func loadServeConfig(getenv func(string) string) (*serveConfig, []string, error)
 
 	proxies := getenv("TASKWONDO_MCP_TRUSTED_PROXIES")
 	if strings.TrimSpace(proxies) == "" {
-		proxies = "172.16.0.0/12"
+		proxies = defaultTrustedProxies
 	}
 	if cfg.trustedProxies, err = parseTrustedProxies(proxies); err != nil {
 		return nil, warnings, fmt.Errorf("TASKWONDO_MCP_TRUSTED_PROXIES: %w", err)
+	}
+	if cfg.trustedProxyHops, err = positiveIntEnv(getenv, "TASKWONDO_MCP_TRUSTED_PROXY_HOPS", 1); err != nil {
+		return nil, warnings, err
 	}
 
 	maxBytes, err := positiveIntEnv(getenv, "TASKWONDO_MCP_MAX_ATTACHMENT_BYTES", int(defaultMaxAttachmentBytes))
@@ -116,6 +126,10 @@ func loadServeConfig(getenv func(string) string) (*serveConfig, []string, error)
 		return nil, warnings, err
 	}
 	cfg.maxAttachmentBytes = int64(maxBytes)
+
+	if cfg.maxConcurrentLarge, err = positiveIntEnv(getenv, "TASKWONDO_MCP_MAX_CONCURRENT_ATTACHMENTS", defaultMaxLarge); err != nil {
+		return nil, warnings, err
+	}
 
 	return cfg, warnings, nil
 }
@@ -149,10 +163,14 @@ type remoteServer struct {
 	cfg       *serveConfig
 	log       zerolog.Logger
 	exchanger *tokenExchanger
-	limiter   *ipRateLimiter
-	challenge challenger
-	mcp       http.Handler
-	metadata  []byte
+	// ipLimiter pays for requests that did not authenticate; subjectLimiter
+	// for authenticated ones, per connector token.
+	ipLimiter      *rateLimiter
+	subjectLimiter *rateLimiter
+	large          *largeGate
+	challenge      challenger
+	mcp            http.Handler
+	metadata       []byte
 }
 
 func newRemoteServer(cfg *serveConfig, log zerolog.Logger) *remoteServer {
@@ -169,13 +187,15 @@ func newRemoteServer(cfg *serveConfig, log zerolog.Logger) *remoteServer {
 		"resource_name":            "Taskwondo",
 	})
 	return &remoteServer{
-		cfg:       cfg,
-		log:       log,
-		exchanger: newTokenExchanger(cfg.apiURL, cfg.clientSecret, log),
-		limiter:   newIPRateLimiter(cfg.rateLimit, cfg.rateBurst),
-		challenge: challenger{metadataURL: cfg.metadataURL()},
-		mcp:       streamable,
-		metadata:  metadata,
+		cfg:            cfg,
+		log:            log,
+		exchanger:      newTokenExchanger(cfg.apiURL, cfg.clientSecret, log),
+		ipLimiter:      newRateLimiter(cfg.rateLimit, cfg.rateBurst),
+		subjectLimiter: newRateLimiter(cfg.rateLimit, cfg.rateBurst),
+		large:          newLargeGate(cfg.maxConcurrentLarge),
+		challenge:      challenger{metadataURL: cfg.metadataURL()},
+		mcp:            streamable,
+		metadata:       metadata,
 	}
 }
 
@@ -214,8 +234,16 @@ func (s *remoteServer) serveMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serveMCP is POST/GET/DELETE /mcp: CORS, then the per-IP limit, then the
-// bearer's shape, then the exchange that validates it, and only then MCP.
+// serveMCP is POST/GET/DELETE /mcp: CORS, then the per-IP check, then the
+// bearer's shape, then the exchange that validates it, then the per-subject
+// limit, and only then MCP.
+//
+// The per-IP bucket is checked before anything else, so an IP that spent it
+// is refused before any exchange, but it is only charged for a request that
+// does not authenticate. An authenticated request is charged to its
+// subject's bucket instead: many users behind one address (an office, a
+// connector platform's egress) do not throttle each other, while a flood of
+// bad bearers from one address still runs dry.
 func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 	setCORSHeaders(w)
 	if r.Method == http.MethodOptions {
@@ -223,27 +251,37 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := clientIP(r, s.cfg.trustedProxies)
-	if ok, wait := s.limiter.allow(rateLimitKey(ip)); !ok {
+	ipKey := rateLimitKey(clientIP(r, s.cfg.trustedProxies, s.cfg.trustedProxyHops))
+	if ok, wait := s.ipLimiter.check(ipKey); !ok {
 		writeRateLimited(w, retryAfterSeconds(wait))
 		return
 	}
 
 	bearer, present := bearerFromRequest(r)
 	if !present {
+		s.ipLimiter.charge(ipKey)
 		s.challenge.unauthorized(w, false)
 		return
 	}
 	if !wellShapedAccessToken(bearer) {
+		s.ipLimiter.charge(ipKey)
 		s.challenge.unauthorized(w, true)
 		return
 	}
 	if _, err := s.exchanger.token(r.Context(), bearer); err != nil {
+		// An outage is charged too: every request that did not authenticate
+		// is, so a flood of well-shaped bearers during one is still bounded.
+		s.ipLimiter.charge(ipKey)
 		if errors.Is(err, errSubjectRefused) {
 			s.challenge.unauthorized(w, true)
 		} else {
 			writeUnavailable(w)
 		}
+		return
+	}
+	subjectKey := hashSubject(bearer)
+	if ok, wait := s.subjectLimiter.allow(hex.EncodeToString(subjectKey[:])); !ok {
+		writeRateLimited(w, retryAfterSeconds(wait))
 		return
 	}
 
@@ -254,14 +292,18 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.cfg.requestBodyLimit()))
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeEnvelopeError(w, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE",
-				fmt.Sprintf("request body larger than %d bytes", s.cfg.requestBodyLimit()))
-			return
-		}
+	// A large request holds its slot until its reply is written.
+	slot := &largeSlot{gate: s.large}
+	defer slot.release()
+	body, prefix, err := openBody(r.Context(), w, r, s.cfg.requestBodyLimit(), slot)
+	switch {
+	case errors.Is(err, errServerBusy):
+		writeBusy(w, prefix)
+		return
+	case body.tooLarge:
+		s.writeTooLarge(w)
+		return
+	case err != nil:
 		writeEnvelopeError(w, http.StatusBadRequest, "BAD_REQUEST", "could not read the request body")
 		return
 	}
@@ -269,24 +311,32 @@ func (s *remoteServer) serveMCP(w http.ResponseWriter, r *http.Request) {
 	outcome := &requestOutcome{}
 	source := &exchangedTokenSource{ex: s.exchanger, subject: secret(bearer), outcome: outcome}
 	ctx := withCredentials(r.Context(), exchangedCredentials{apiURL: s.cfg.apiURL, source: source})
+	ctx = s.log.WithContext(ctx)
 	ctx = withServeInfo(ctx, &serveInfo{maxAttachmentBytes: s.cfg.maxAttachmentBytes, webBaseURL: s.cfg.issuer})
+	ctx = withLargeSlot(ctx, slot)
 	inner := r.WithContext(ctx)
-	inner.Body = io.NopCloser(bytes.NewReader(body))
-	inner.ContentLength = int64(len(body))
+	inner.Body = body
 
 	// The reply is held until the call is over: a tool that learned mid-call
 	// that the credential is dead turns it into the 401 or the 503.
 	rec := newBufferedResponse()
 	s.mcp.ServeHTTP(rec, inner)
 
-	switch outcome.get() {
-	case http.StatusUnauthorized:
+	switch {
+	case body.tooLarge:
+		s.writeTooLarge(w)
+	case outcome.get() == http.StatusUnauthorized:
 		s.challenge.unauthorized(w, true)
-	case http.StatusServiceUnavailable:
+	case outcome.get() == http.StatusServiceUnavailable:
 		writeUnavailable(w)
 	default:
 		rec.copyTo(w)
 	}
+}
+
+func (s *remoteServer) writeTooLarge(w http.ResponseWriter) {
+	writeEnvelopeError(w, http.StatusRequestEntityTooLarge, "REQUEST_TOO_LARGE",
+		fmt.Sprintf("request body larger than %d bytes", s.cfg.requestBodyLimit()))
 }
 
 // bufferedResponse collects a handler's reply so it can be replaced.

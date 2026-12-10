@@ -35,7 +35,11 @@ type authServer struct {
 	t *testing.T
 
 	mu             sync.Mutex
-	prmMode        string // "ok", "404", "html", "wrong-resource"
+	prmMode        string // "ok", "404", "html", "wrong-resource", "500", "429"
+	metaStatus     int    // non-zero: the authorization server metadata answers this status
+	endpoints      map[string]string
+	redirectTo     string // /redirect/* answers 307 to redirectTo + the same path
+	onRevoke       func(token string)
 	issuer         string // "" means the server's own URL
 	grantTypes     []string
 	codes          map[string]codeGrant
@@ -89,10 +93,19 @@ func (a *authServer) serve(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, "<!doctype html><html><body>app</body></html>")
 		case "wrong-resource":
 			writeJSON(w, map[string]any{"resource": "https://elsewhere.example.com/api"})
+		case "500":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case "429":
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "slow down", http.StatusTooManyRequests)
 		default:
 			writeJSON(w, map[string]any{"resource": a.URL + "/api", "authorization_servers": []string{a.iss()}})
 		}
 	case "/.well-known/oauth-authorization-server":
+		if a.metaStatus != 0 {
+			http.Error(w, "unavailable", a.metaStatus)
+			return
+		}
 		doc := map[string]any{
 			"issuer":                           a.iss(),
 			"authorization_endpoint":           a.URL + "/oauth/authorize",
@@ -104,11 +117,20 @@ func (a *authServer) serve(w http.ResponseWriter, r *http.Request) {
 		if a.grantTypes != nil {
 			doc["grant_types_supported"] = a.grantTypes
 		}
+		for k, v := range a.endpoints {
+			doc[k] = v
+		}
 		writeJSON(w, doc)
+	case "/redirect/token", "/redirect/revoke":
+		w.Header().Set("Location", a.redirectTo+r.URL.Path)
+		w.WriteHeader(http.StatusTemporaryRedirect)
 	case "/api/v1/oauth/token":
 		a.serveToken(w, r)
 	case "/api/v1/oauth/revoke":
 		_ = r.ParseForm()
+		if a.onRevoke != nil {
+			a.onRevoke(r.PostForm.Get("token"))
+		}
 		a.revoked = append(a.revoked, r.PostForm.Get("token"))
 		delete(a.refresh, r.PostForm.Get("token"))
 		w.WriteHeader(http.StatusOK)
@@ -209,6 +231,7 @@ type browser struct {
 	a      *authServer
 	forged bool
 	errorQ string // send ?error=<this> instead of a code
+	never  bool   // never come back to the loopback listener
 
 	mu           sync.Mutex
 	forgedStatus []int
@@ -226,6 +249,9 @@ func (b *browser) open(raw string) error {
 	b.mu.Lock()
 	b.opened = append(b.opened, raw)
 	b.mu.Unlock()
+	if b.never {
+		return nil
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return err
@@ -358,6 +384,32 @@ func TestDiscoveryFallsBackToLegacy(t *testing.T) {
 			t.Fatalf("got %+v %q %v", srv, notice, err)
 		}
 	})
+	t.Run("endpoints off the issuer's origin", func(t *testing.T) {
+		for _, key := range []string{"authorization_endpoint", "token_endpoint", "revocation_endpoint"} {
+			for _, other := range []string{"https://evil.example.com/x", "SAME-HOST-OTHER-PORT", "SAME-HOST-HTTPS"} {
+				a := newAuthServer(t)
+				u, _ := url.Parse(a.URL)
+				switch other {
+				case "SAME-HOST-OTHER-PORT":
+					other = "http://" + u.Hostname() + ":1/x"
+				case "SAME-HOST-HTTPS":
+					other = "https://" + u.Host + "/x"
+				}
+				a.endpoints = map[string]string{key: other}
+				srv, notice, err := discoverOAuth(context.Background(), http.DefaultClient, a.URL)
+				if err != nil || srv != nil || !strings.Contains(notice, "endpoints outside "+a.URL) {
+					t.Fatalf("%s=%s: got %+v %q %v, want legacy with a notice", key, other, srv, notice, err)
+				}
+			}
+		}
+	})
+	t.Run("endpoints on the issuer's origin, any case", func(t *testing.T) {
+		a := newAuthServer(t)
+		a.endpoints = map[string]string{"token_endpoint": strings.Replace(a.URL, "http://", "HTTP://", 1) + "/api/v1/oauth/token"}
+		if srv, notice, err := discoverOAuth(context.Background(), http.DefaultClient, a.URL); err != nil || srv == nil || notice != "" {
+			t.Fatalf("got %+v %q %v", srv, notice, err)
+		}
+	})
 	t.Run("supported", func(t *testing.T) {
 		a := newAuthServer(t)
 		srv, _, err := discoverOAuth(context.Background(), http.DefaultClient, a.URL)
@@ -365,6 +417,42 @@ func TestDiscoveryFallsBackToLegacy(t *testing.T) {
 			t.Fatalf("got %+v %v", srv, err)
 		}
 	})
+}
+
+// A server that is down, overloaded or unreachable says nothing about OAuth
+// support: the sign-in stops with a retryable error instead of minting a
+// permanent key through the legacy flow.
+func TestDiscoveryOutageIsRetryableNotLegacy(t *testing.T) {
+	setups := map[string]func(a *authServer){
+		"resource metadata 500": func(a *authServer) { a.prmMode = "500" },
+		"resource metadata 429": func(a *authServer) { a.prmMode = "429" },
+		"server metadata 503":   func(a *authServer) { a.metaStatus = http.StatusServiceUnavailable },
+		"server metadata 429":   func(a *authServer) { a.metaStatus = http.StatusTooManyRequests },
+		"no answer":             func(a *authServer) { a.Close() },
+	}
+	for name, setup := range setups {
+		t.Run(name, func(t *testing.T) {
+			a := newAuthServer(t)
+			stdioEnv(t, a)
+			setup(a)
+			srv, _, err := discoverOAuth(context.Background(), http.DefaultClient, a.URL)
+			if srv != nil || err != errDiscoveryUnavailable {
+				t.Fatalf("discover = %+v %v", srv, err)
+			}
+			b := newBrowser(t, a)
+			s, ctx := loginServer(b)
+			result := callTool(t, s, ctx, "login", nil)
+			if !result.IsError || !strings.Contains(allText(result), "Taskwondo is not reachable right now; try again") {
+				t.Fatalf("login = %q", allText(result))
+			}
+			if strings.Contains(allText(result), a.URL) {
+				t.Fatalf("login result names the URL: %q", allText(result))
+			}
+			if len(b.opened) != 0 {
+				t.Fatalf("a browser was opened: %v", b.opened)
+			}
+		})
+	}
 }
 
 func TestLegacyLoginWithIssuerMismatchNotice(t *testing.T) {
@@ -475,6 +563,209 @@ func TestOAuthLoginDenied(t *testing.T) {
 	}
 	if strings.Contains(b.finalBody, "<script>") || !strings.Contains(b.finalBody, "Sign-in failed") {
 		t.Fatalf("callback page reflects the error parameter")
+	}
+}
+
+// signInOnce runs the login tool against a and fails the test on an error.
+func signInOnce(t *testing.T, a *authServer) {
+	t.Helper()
+	b := newBrowser(t, a)
+	s, ctx := loginServer(b)
+	if r := callTool(t, s, ctx, "login", nil); r.IsError {
+		t.Fatalf("login: %s", allText(r))
+	}
+	<-b.done
+}
+
+func TestReloginRevokesThePreviousSessionAfterSaving(t *testing.T) {
+	a := newAuthServer(t)
+	dir := stdioEnv(t, a)
+	old := seedTokenFile(t, a, dir, time.Now().Add(time.Hour))
+	var onDisk *tokenFile
+	a.onRevoke = func(string) { onDisk, _ = newTokenStore(dir).load() }
+
+	signInOnce(t, a)
+
+	a.mu.Lock()
+	revoked := append([]string(nil), a.revoked...)
+	a.mu.Unlock()
+	if len(revoked) != 1 || revoked[0] != string(old.RefreshToken) {
+		t.Fatalf("revoked %v, want only the previous refresh token", revoked)
+	}
+	if onDisk == nil || !onDisk.hasTokens() || onDisk.RefreshToken == old.RefreshToken {
+		t.Fatalf("the previous session was revoked before the new pair was stored: %+v", onDisk)
+	}
+	if got := readTokenFile(t, dir); got.RefreshToken == old.RefreshToken || string(got.extra["future_field"]) != `"keep me"` {
+		t.Fatalf("token file after re-login = %+v", got)
+	}
+}
+
+func TestFailedReloginKeepsTheSession(t *testing.T) {
+	cases := map[string]func(b *browser){
+		"denied": func(b *browser) { b.errorQ = "access_denied" },
+		"timed out": func(b *browser) {
+			old := loginTimeout
+			loginTimeout = 200 * time.Millisecond
+			b.t.Cleanup(func() { loginTimeout = old })
+			b.never = true
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := newAuthServer(t)
+			dir := stdioEnv(t, a)
+			old := seedTokenFile(t, a, dir, time.Now().Add(time.Hour))
+			b := newBrowser(t, a)
+			setup(b)
+			s, ctx := loginServer(b)
+			if r := callTool(t, s, ctx, "login", nil); !r.IsError {
+				t.Fatalf("login = %q, want an error", allText(r))
+			}
+			if !b.never {
+				<-b.done
+			}
+			a.mu.Lock()
+			revoked, live := len(a.revoked), a.refresh[string(old.RefreshToken)]
+			a.mu.Unlock()
+			if revoked != 0 || !live {
+				t.Fatalf("revoked %d, previous session live %v", revoked, live)
+			}
+			if got := readTokenFile(t, dir); !got.hasTokens() || got.RefreshToken != old.RefreshToken {
+				t.Fatalf("token file = %+v", got)
+			}
+			// The kept session still works.
+			r := callTool(t, newMCPServer(modeStdio, &toolSession{}, newStdioCredentials()), context.Background(), "list_projects", nil)
+			if r.IsError {
+				t.Fatalf("list_projects after a failed re-login: %s", allText(r))
+			}
+		})
+	}
+}
+
+func TestReloginNeverRevokesAnotherServersSession(t *testing.T) {
+	a := newAuthServer(t)
+	other := newAuthServer(t)
+	dir := stdioEnv(t, a)
+	seedTokenFile(t, other, dir, time.Now().Add(time.Hour))
+
+	signInOnce(t, a)
+
+	for _, srv := range []*authServer{a, other} {
+		srv.mu.Lock()
+		n := len(srv.revoked)
+		srv.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("%s got %d revocations", srv.URL, n)
+		}
+	}
+	if got := readTokenFile(t, dir); got.URL != a.URL || !got.hasTokens() {
+		t.Fatalf("token file = %+v", got)
+	}
+}
+
+// sink records every request that reaches it; nothing should.
+func newSink(t *testing.T) (*httptest.Server, func() int) {
+	t.Helper()
+	var mu sync.Mutex
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		writeJSON(w, map[string]any{"access_token": "twko_" + randHex(32), "refresh_token": "twkor_" + randHex(32), "expires_in": 3600, "token_type": "Bearer"})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() int { mu.Lock(); defer mu.Unlock(); return hits }
+}
+
+func TestTokenPostsDoNotFollowRedirects(t *testing.T) {
+	t.Run("code redemption", func(t *testing.T) {
+		a := newAuthServer(t)
+		sink, hits := newSink(t)
+		a.redirectTo = sink.URL
+		a.endpoints = map[string]string{"token_endpoint": a.URL + "/redirect/token"}
+		dir := stdioEnv(t, a)
+		b := newBrowser(t, a)
+		s, ctx := loginServer(b)
+		r := callTool(t, s, ctx, "login", nil)
+		<-b.done
+		if !r.IsError || !strings.Contains(allText(r), "HTTP 307") {
+			t.Fatalf("login = %q", allText(r))
+		}
+		if hits() != 0 {
+			t.Fatal("the code was forwarded through the redirect")
+		}
+		if tf := readTokenFile(t, dir); tf != nil {
+			t.Fatalf("token file written: %+v", tf)
+		}
+	})
+	t.Run("refresh", func(t *testing.T) {
+		a := newAuthServer(t)
+		sink, hits := newSink(t)
+		a.redirectTo = sink.URL
+		dir := stdioEnv(t, a)
+		tf := seedTokenFile(t, a, dir, time.Now().Add(-time.Minute))
+		tf.TokenEndpoint = a.URL + "/redirect/token"
+		if err := newTokenStore(dir).save(tf); err != nil {
+			t.Fatal(err)
+		}
+		r := callTool(t, newMCPServer(modeStdio, &toolSession{}, newStdioCredentials()), context.Background(), "list_projects", nil)
+		if !r.IsError || !strings.Contains(allText(r), "try again") {
+			t.Fatalf("result = %q", allText(r))
+		}
+		if hits() != 0 {
+			t.Fatal("the refresh token was forwarded through the redirect")
+		}
+		if got := readTokenFile(t, dir); got.SignedOut || got.RefreshToken != tf.RefreshToken {
+			t.Fatalf("a redirect signed the user out: %+v", got)
+		}
+	})
+	t.Run("revoke", func(t *testing.T) {
+		a := newAuthServer(t)
+		sink, hits := newSink(t)
+		a.redirectTo = sink.URL
+		dir := stdioEnv(t, a)
+		tf := seedTokenFile(t, a, dir, time.Now().Add(time.Hour))
+		tf.RevocationEndpoint = a.URL + "/redirect/revoke"
+		if err := newTokenStore(dir).save(tf); err != nil {
+			t.Fatal(err)
+		}
+		r := callTool(t, newMCPServer(modeStdio, &toolSession{}, newStdioCredentials()), context.Background(), "logout", nil)
+		if r.IsError {
+			t.Fatalf("logout: %s", allText(r))
+		}
+		if hits() != 0 {
+			t.Fatal("the refresh token was forwarded through the redirect")
+		}
+	})
+}
+
+// A token file naming endpoints on another host (stale or tampered) never
+// sends its refresh token there: the issuer's own paths are used instead.
+func TestStoredEndpointsOffTheIssuerAreIgnored(t *testing.T) {
+	a := newAuthServer(t)
+	sink, hits := newSink(t)
+	dir := stdioEnv(t, a)
+	tf := seedTokenFile(t, a, dir, time.Now().Add(-time.Minute))
+	tf.TokenEndpoint = sink.URL + "/api/v1/oauth/token"
+	tf.RevocationEndpoint = sink.URL + "/api/v1/oauth/revoke"
+	if err := newTokenStore(dir).save(tf); err != nil {
+		t.Fatal(err)
+	}
+	s := newMCPServer(modeStdio, &toolSession{}, newStdioCredentials())
+	if r := callTool(t, s, context.Background(), "list_projects", nil); r.IsError {
+		t.Fatalf("list_projects: %s", allText(r))
+	}
+	if r := callTool(t, s, context.Background(), "logout", nil); r.IsError {
+		t.Fatalf("logout: %s", allText(r))
+	}
+	if hits() != 0 {
+		t.Fatalf("the other host got %d requests", hits())
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.refreshCalls != 1 || len(a.revoked) != 1 {
+		t.Fatalf("issuer got %d refreshes and %d revocations", a.refreshCalls, len(a.revoked))
 	}
 }
 
@@ -795,6 +1086,35 @@ func TestTokenFileSymlinkRefused(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(target); !strings.Contains(string(data), "twkor_x") {
 		t.Fatal("write followed the symlink")
+	}
+}
+
+func TestCredentialsSymlinkRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows; the reparse-point check is exercised by the build")
+	}
+	a := newAuthServer(t)
+	a.legacyKeys["twk_planted"] = true
+	dir := stdioEnv(t, a)
+	target := filepath.Join(t.TempDir(), "planted.json")
+	data, _ := json.Marshal(map[string]any{"url": a.URL, "api_key": "twk_planted"})
+	if err := os.WriteFile(target, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, credentialsPath(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCredentialsRaw(dir); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("load = %v, want a refusal", err)
+	}
+	r := callTool(t, newMCPServer(modeStdio, &toolSession{}, newStdioCredentials()), context.Background(), "list_projects", nil)
+	if !r.IsError {
+		t.Fatal("a symlinked credentials.json was used")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.resourceAuths) != 0 {
+		t.Fatalf("the planted key was sent: %v", a.resourceAuths)
 	}
 }
 
