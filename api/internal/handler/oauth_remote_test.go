@@ -105,10 +105,10 @@ func TestOAuthRegisterRedirectRules(t *testing.T) {
 		{"https://user@connector.example.com/cb"}, // userinfo
 		{"/relative"}, // not absolute
 		{"https://xn--e1afmkfd.example/cb", "ftp://x/cb"}, // one bad among good
-		{"https://сonnector.example.com/cb"},            // Cyrillic homograph
-		{"https://connector.example.com​/cb"},           // zero-width
-		{"https://Connector.example.com/cb"},            // not lowercase
-		{"https://connector.example.com./cb"},           // trailing dot
+		{"https://сonnector.example.com/cb"},              // Cyrillic homograph
+		{"https://connector.example.com​/cb"},             // zero-width
+		{"https://Connector.example.com/cb"},              // not lowercase
+		{"https://connector.example.com./cb"},             // trailing dot
 		{"https://connector.example.com/" + strings.Repeat("a", 2048)},
 		{"https://a.example/1", "https://a.example/2", "https://a.example/3", "https://a.example/4", "https://a.example/5",
 			"https://a.example/6", "https://a.example/7", "https://a.example/8", "https://a.example/9", "https://a.example/10", "https://a.example/11"},
@@ -137,7 +137,9 @@ func TestOAuthRegisterRedirectRules(t *testing.T) {
 // A client's redirect URIs total at most 4096 bytes.
 func TestOAuthRegisterRedirectBytes(t *testing.T) {
 	e := newOAuthEnv(t, withRemoteMCP())
-	uri := func(i int) string { return "https://connector.example.com/" + strings.Repeat(string(rune('a'+i)), 1500) }
+	uri := func(i int) string {
+		return "https://connector.example.com/" + strings.Repeat(string(rune('a'+i)), 1500)
+	}
 	w := e.register(map[string]any{"redirect_uris": []string{uri(0), uri(1), uri(2)}})
 	if c, d := oauthError(t, w); w.Code != 400 || c != "invalid_redirect_uri" || !strings.Contains(d, "4096") {
 		t.Fatalf("over 4096 bytes: %d %s", w.Code, w.Body.String())
