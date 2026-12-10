@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,19 +18,27 @@ import (
 	"time"
 )
 
-// Client is an HTTP client for the Taskwondo REST API.
+// Client is an HTTP client for the Taskwondo REST API, bound to one tool call.
 type Client struct {
+	ctx        context.Context
 	baseURL    string
-	apiKey     string
+	tokens     tokenSource
 	namespace  string // active namespace slug (empty = default)
 	httpClient *http.Client
 }
 
-// NewClient creates a new Taskwondo API client.
+// NewClient creates a client with a fixed bearer, such as an API key.
 func NewClient(baseURL, apiKey, namespace string) *Client {
+	return newClientWithSource(context.Background(), baseURL, staticToken{value: secret(apiKey)}, namespace)
+}
+
+// newClientWithSource creates a client that asks tokens for its bearer on every
+// request and sends every request under ctx.
+func newClientWithSource(ctx context.Context, baseURL string, tokens tokenSource, namespace string) *Client {
 	return &Client{
+		ctx:       ctx,
 		baseURL:   strings.TrimRight(baseURL, "/"),
-		apiKey:    apiKey,
+		tokens:    tokens,
 		namespace: namespace,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
@@ -69,6 +81,15 @@ type User struct {
 	Email       string `json:"email"`
 	DisplayName string `json:"display_name"`
 	GlobalRole  string `json:"global_role"`
+	// OAuthClient is set by /auth/me for an OAuth principal: the app the user
+	// consented to.
+	OAuthClient *OAuthClientInfo `json:"oauth_client,omitempty"`
+}
+
+// OAuthClientInfo names the OAuth client behind a token.
+type OAuthClientInfo struct {
+	ClientID   string `json:"client_id"`
+	ClientName string `json:"client_name"`
 }
 
 type Project struct {
@@ -126,17 +147,6 @@ type Comment struct {
 	UpdatedAt  string  `json:"updated_at"`
 }
 
-type Workflow struct {
-	ID          string           `json:"id"`
-	ProjectID   *string          `json:"project_id,omitempty"`
-	Name        string           `json:"name"`
-	Description *string          `json:"description,omitempty"`
-	IsDefault   bool             `json:"is_default"`
-	Statuses    []WorkflowStatus `json:"statuses"`
-	CreatedAt   string           `json:"created_at"`
-	UpdatedAt   string           `json:"updated_at"`
-}
-
 type WorkflowStatus struct {
 	ID          string  `json:"id"`
 	Name        string  `json:"name"`
@@ -169,28 +179,19 @@ func (c *Client) nsPrefix() string {
 // --- API methods ---
 
 func (c *Client) doRequest(method, path string, body interface{}) ([]byte, error) {
-	var bodyReader io.Reader
+	var payload []byte
+	contentType := ""
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
 			return nil, fmt.Errorf("marshal request: %w", err)
 		}
-		bodyReader = bytes.NewReader(data)
+		payload = data
+		contentType = "application/json"
 	}
-
-	req, err := http.NewRequest(method, c.baseURL+path, bodyReader)
+	resp, err := c.send(c.httpClient, method, path, payload, contentType)
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
+		return nil, err
 	}
 	defer resp.Body.Close()
 
@@ -198,16 +199,75 @@ func (c *Client) doRequest(method, path string, body interface{}) ([]byte, error
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
 	}
-
 	if resp.StatusCode >= 400 {
-		var apiErr apiError
-		if json.Unmarshal(respBody, &apiErr) == nil && apiErr.Error.Message != "" {
-			return nil, fmt.Errorf("%s (HTTP %d)", apiErr.Error.Message, resp.StatusCode)
-		}
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		return nil, apiErrorFromBody(resp.StatusCode, respBody)
 	}
-
 	return respBody, nil
+}
+
+// send performs one API request with the current bearer. When the API answers
+// 401 and the token source can renew its credential, the request is sent once
+// more, body included, with the fresh bearer. The caller closes the body.
+func (c *Client) send(httpClient *http.Client, method, path string, payload []byte, contentType string) (*http.Response, error) {
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for attempt := 0; ; attempt++ {
+		token, err := c.tokens.Token(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var bodyReader io.Reader
+		if payload != nil {
+			bodyReader = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+		if err != nil {
+			return nil, fmt.Errorf("create request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("User-Agent", userAgent())
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("request failed: %w", err)
+		}
+		if resp.StatusCode != http.StatusUnauthorized || attempt > 0 {
+			return resp, nil
+		}
+		renewErr := c.tokens.Unauthorized(ctx, token)
+		if renewErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+			resp.Body.Close()
+			continue
+		}
+		if errors.Is(renewErr, errNoRetry) {
+			return resp, nil
+		}
+		resp.Body.Close()
+		return nil, renewErr
+	}
+}
+
+// apiErrorFromBody turns an API error response into an error that names the
+// API's message when there is one.
+func apiErrorFromBody(status int, body []byte) error {
+	var apiErr apiError
+	if json.Unmarshal(body, &apiErr) == nil && apiErr.Error.Message != "" {
+		return fmt.Errorf("%s (HTTP %d)", apiErr.Error.Message, status)
+	}
+	return fmt.Errorf("HTTP %d: %s", status, truncateForError(body))
+}
+
+func truncateForError(body []byte) string {
+	const max = 512
+	if len(body) > max {
+		return string(body[:max]) + "…"
+	}
+	return string(body)
 }
 
 func (c *Client) GetMe() (*User, error) {
@@ -464,22 +524,6 @@ func (c *Client) CreateComment(projectKey string, itemNumber int, params CreateC
 	return &comment, nil
 }
 
-func (c *Client) ListWorkflows() ([]Workflow, error) {
-	data, err := c.doRequest("GET", "/api/v1/admin/workflows", nil)
-	if err != nil {
-		return nil, err
-	}
-	var resp apiResponse
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return nil, fmt.Errorf("decode response: %w", err)
-	}
-	var workflows []Workflow
-	if err := json.Unmarshal(resp.Data, &workflows); err != nil {
-		return nil, fmt.Errorf("decode workflows: %w", err)
-	}
-	return workflows, nil
-}
-
 type Attachment struct {
 	ID          string `json:"id"`
 	UploaderID  string `json:"uploader_id"`
@@ -491,46 +535,41 @@ type Attachment struct {
 	CreatedAt   string `json:"created_at"`
 }
 
-func (c *Client) UploadAttachment(projectKey string, itemNumber int, filePath, comment string) (*Attachment, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, fmt.Errorf("open file: %w", err)
-	}
-	defer f.Close()
-
+// UploadAttachment uploads content as filename to a work item. contentType is
+// optional; without it the part is sent as application/octet-stream.
+func (c *Client) UploadAttachment(projectKey string, itemNumber int, filename string, content []byte, contentType, comment string) (*Attachment, error) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 
-	part, err := writer.CreateFormFile("file", filepath.Base(filePath))
+	var part io.Writer
+	var err error
+	if contentType == "" {
+		part, err = writer.CreateFormFile("file", filename)
+	} else {
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": "file", "filename": filename}))
+		h.Set("Content-Type", contentType)
+		part, err = writer.CreatePart(h)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create form file: %w", err)
 	}
-	if _, err := io.Copy(part, f); err != nil {
+	if _, err := part.Write(content); err != nil {
 		return nil, fmt.Errorf("copy file: %w", err)
 	}
-
 	if comment != "" {
 		if err := writer.WriteField("comment", comment); err != nil {
 			return nil, fmt.Errorf("write comment field: %w", err)
 		}
 	}
-
 	if err := writer.Close(); err != nil {
 		return nil, fmt.Errorf("close multipart writer: %w", err)
 	}
 
 	path := fmt.Sprintf("/api/v1"+c.nsPrefix()+"/projects/%s/items/%d/attachments", url.PathEscape(projectKey), itemNumber)
-	req, err := http.NewRequest("POST", c.baseURL+path, &body)
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-
 	// Use a longer timeout for file uploads
 	uploadClient := &http.Client{Timeout: 2 * time.Minute}
-	resp, err := uploadClient.Do(req)
+	resp, err := c.send(uploadClient, "POST", path, body.Bytes(), writer.FormDataContentType())
 	if err != nil {
 		return nil, fmt.Errorf("upload failed: %w", err)
 	}
@@ -540,13 +579,8 @@ func (c *Client) UploadAttachment(projectKey string, itemNumber int, filePath, c
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
 	}
-
 	if resp.StatusCode >= 400 {
-		var apiErr apiError
-		if json.Unmarshal(respBody, &apiErr) == nil && apiErr.Error.Message != "" {
-			return nil, fmt.Errorf("%s (HTTP %d)", apiErr.Error.Message, resp.StatusCode)
-		}
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		return nil, apiErrorFromBody(resp.StatusCode, respBody)
 	}
 
 	var apiResp apiResponse
@@ -558,6 +592,15 @@ func (c *Client) UploadAttachment(projectKey string, itemNumber int, filePath, c
 		return nil, fmt.Errorf("decode attachment: %w", err)
 	}
 	return &attachment, nil
+}
+
+// UploadAttachmentFile uploads a local file (stdio mode only).
+func (c *Client) UploadAttachmentFile(projectKey string, itemNumber int, filePath, comment string) (*Attachment, error) {
+	content, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("open file: %w", err)
+	}
+	return c.UploadAttachment(projectKey, itemNumber, filepath.Base(filePath), content, "", comment)
 }
 
 type Event struct {
@@ -928,39 +971,51 @@ func (c *Client) DeleteRelation(projectKey string, itemNumber int, relationID st
 
 // --- Attachment download ---
 
-// DownloadAttachment downloads an attachment and saves it to destPath.
-func (c *Client) DownloadAttachment(projectKey string, itemNumber int, attachmentID, destPath string) (int64, error) {
+// errAttachmentTooLarge is returned when a download exceeds its limit.
+var errAttachmentTooLarge = errors.New("attachment larger than the limit")
+
+// DownloadAttachmentTo streams an attachment into w. A limit above zero stops
+// the copy with errAttachmentTooLarge once more than limit bytes arrive. It
+// returns the bytes written and the response's Content-Type.
+func (c *Client) DownloadAttachmentTo(projectKey string, itemNumber int, attachmentID string, w io.Writer, limit int64) (int64, string, error) {
 	path := fmt.Sprintf("/api/v1"+c.nsPrefix()+"/projects/%s/items/%d/attachments/%s", url.PathEscape(projectKey), itemNumber, url.PathEscape(attachmentID))
-	reqURL := c.baseURL + path
-
-	req, err := http.NewRequest("GET", reqURL, nil)
+	resp, err := c.send(c.httpClient, "GET", path, nil, "")
 	if err != nil {
-		return 0, fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("request failed: %w", err)
+		return 0, "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return 0, fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return 0, "", apiErrorFromBody(resp.StatusCode, body)
+	}
+	if limit > 0 && resp.ContentLength > limit {
+		return 0, "", errAttachmentTooLarge
 	}
 
+	src := io.Reader(resp.Body)
+	if limit > 0 {
+		src = io.LimitReader(resp.Body, limit+1)
+	}
+	n, err := io.Copy(w, src)
+	if err != nil {
+		return n, "", fmt.Errorf("write file: %w", err)
+	}
+	if limit > 0 && n > limit {
+		return n, "", errAttachmentTooLarge
+	}
+	return n, resp.Header.Get("Content-Type"), nil
+}
+
+// DownloadAttachment downloads an attachment and saves it to destPath (stdio mode only).
+func (c *Client) DownloadAttachment(projectKey string, itemNumber int, attachmentID, destPath string) (int64, error) {
 	f, err := os.Create(destPath)
 	if err != nil {
 		return 0, fmt.Errorf("create file: %w", err)
 	}
 	defer f.Close()
-
-	n, err := io.Copy(f, resp.Body)
-	if err != nil {
-		return 0, fmt.Errorf("write file: %w", err)
-	}
-	return n, nil
+	n, _, err := c.DownloadAttachmentTo(projectKey, itemNumber, attachmentID, f, 0)
+	return n, err
 }
 
 // --- Attachment delete ---
